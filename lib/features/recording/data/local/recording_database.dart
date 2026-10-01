@@ -44,6 +44,31 @@ class RecordingDatabase {
     );
   }
 
+  /// Every CREATE below says IF NOT EXISTS, and every ALTER goes through
+  /// [_addColumn], for the same reason: a migration step is not guaranteed to
+  /// run exactly once.
+  ///
+  /// Add a column only if it is not already there.
+  ///
+  /// SQLite has no `ADD COLUMN IF NOT EXISTS`, and a migration is not
+  /// guaranteed to run exactly once: if the process is killed between the last
+  /// statement and the version being written, every later launch replays the
+  /// whole step. A bare ALTER then throws "duplicate column name", the open
+  /// fails, and the app shows an empty database to somebody whose lectures are
+  /// all still sitting there.
+  ///
+  /// That happened. Every ALTER below goes through here now.
+  static Future<void> _addColumn(
+    DatabaseExecutor db,
+    String table,
+    String column,
+    String type,
+  ) async {
+    final existing = await db.rawQuery('PRAGMA table_info($table)');
+    if (existing.any((c) => c['name'] == column)) return;
+    await db.execute('ALTER TABLE $table ADD COLUMN $column $type');
+  }
+
   @visibleForTesting
   static Future<void> upgrade(Database db, int from, int to) async {
     // `to` is honoured as well as `from`. In the app they are always the
@@ -55,15 +80,15 @@ class RecordingDatabase {
     if (step(2)) await _createTimetable(db);
     // sqflite already runs this in a transaction: all of it, or none.
     if (step(3)) {
-      await db.execute('ALTER TABLE subjects ADD COLUMN lab_of TEXT');
-      await db.execute('ALTER TABLE subjects ADD COLUMN teacher TEXT');
+      await _addColumn(db, 'subjects', 'lab_of', 'TEXT');
+      await _addColumn(db, 'subjects', 'teacher', 'TEXT');
       await LabSubjects.splitTimetableLabs(db);
     }
     if (step(4)) await _createGroupTables(db);
     // When the student went over this lecture. Null means it is still waiting,
     // which is what the study reminder counts.
     if (step(5)) {
-      await db.execute('ALTER TABLE recordings ADD COLUMN studied_at TEXT');
+      await _addColumn(db, 'recordings', 'studied_at', 'TEXT');
     }
     if (step(6)) await _createClassSpaceTables(db);
     // v6 shipped with this column called `notified`, and it was renamed to
@@ -82,8 +107,8 @@ class RecordingDatabase {
     // A lecture taken from a classmate: whose it was, and which shared note
     // it came from so the same one is never taken twice.
     if (step(9)) {
-      await db.execute('ALTER TABLE recordings ADD COLUMN from_note_id TEXT');
-      await db.execute('ALTER TABLE recordings ADD COLUMN from_author TEXT');
+      await _addColumn(db, 'recordings', 'from_note_id', 'TEXT');
+      await _addColumn(db, 'recordings', 'from_author', 'TEXT');
     }
     if (step(10)) await _purgeSampleData(db);
     if (step(11)) await _purgeTakenLectures(db);
@@ -102,10 +127,8 @@ class RecordingDatabase {
     if (step(13)) {
       await db.execute('DROP TABLE IF EXISTS class_announcements');
       await db.execute('DROP TABLE IF EXISTS class_notes');
-      await db.execute('ALTER TABLE subjects ADD COLUMN class_subject_id TEXT');
-      await db.execute(
-        'ALTER TABLE timetable_slots ADD COLUMN class_subject_id TEXT',
-      );
+      await _addColumn(db, 'subjects', 'class_subject_id', 'TEXT');
+      await _addColumn(db, 'timetable_slots', 'class_subject_id', 'TEXT');
       await _createClassPostsTable(db);
     }
   }
@@ -262,7 +285,7 @@ class RecordingDatabase {
   /// them and then they go.
   static Future<void> _createGroupTables(DatabaseExecutor db) async {
     await db.execute('''
-      CREATE TABLE class_groups (
+      CREATE TABLE IF NOT EXISTS class_groups (
         chat_id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         subject_id TEXT,
@@ -274,7 +297,7 @@ class RecordingDatabase {
     ''');
 
     await db.execute('''
-      CREATE TABLE group_messages (
+      CREATE TABLE IF NOT EXISTS group_messages (
         id TEXT PRIMARY KEY,
         chat_id TEXT NOT NULL,
         subject_id TEXT,
@@ -289,10 +312,10 @@ class RecordingDatabase {
     ''');
 
     await db.execute(
-      'CREATE INDEX idx_messages_chat ON group_messages(chat_id, posted_at)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_chat ON group_messages(chat_id, posted_at)',
     );
     await db.execute(
-      'CREATE INDEX idx_messages_status ON group_messages(status)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_status ON group_messages(status)',
     );
   }
 
@@ -302,7 +325,7 @@ class RecordingDatabase {
   /// [DateTime.weekday] (1 = Monday).
   static Future<void> _createTimetable(DatabaseExecutor db) async {
     await db.execute('''
-      CREATE TABLE timetable_slots (
+      CREATE TABLE IF NOT EXISTS timetable_slots (
         id TEXT PRIMARY KEY,
         subject_id TEXT NOT NULL,
         weekday INTEGER NOT NULL,
@@ -315,7 +338,7 @@ class RecordingDatabase {
       )
     ''');
     await db.execute(
-      'CREATE INDEX idx_timetable_day ON timetable_slots(weekday, start_minute)',
+      'CREATE INDEX IF NOT EXISTS idx_timetable_day ON timetable_slots(weekday, start_minute)',
     );
   }
 
@@ -323,7 +346,7 @@ class RecordingDatabase {
     // Subjects a lecture can be filed under. A lab is its own subject, with
     // `lab_of` pointing at its theory course.
     await db.execute('''
-      CREATE TABLE subjects (
+      CREATE TABLE IF NOT EXISTS subjects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         color TEXT NOT NULL DEFAULT '#6366F1',
@@ -336,7 +359,7 @@ class RecordingDatabase {
     ''');
 
     await db.execute('''
-      CREATE TABLE recordings (
+      CREATE TABLE IF NOT EXISTS recordings (
         id TEXT PRIMARY KEY,
         subject_id TEXT NOT NULL,
         title TEXT NOT NULL,
@@ -356,7 +379,7 @@ class RecordingDatabase {
     ''');
 
     await db.execute('''
-      CREATE TABLE audio_chunks (
+      CREATE TABLE IF NOT EXISTS audio_chunks (
         id TEXT PRIMARY KEY,
         recording_id TEXT NOT NULL,
         sequence_number INTEGER NOT NULL,
@@ -370,7 +393,7 @@ class RecordingDatabase {
     ''');
 
     await db.execute('''
-      CREATE TABLE photos (
+      CREATE TABLE IF NOT EXISTS photos (
         id TEXT PRIMARY KEY,
         recording_id TEXT NOT NULL,
         chunk_index INTEGER NOT NULL,
@@ -383,16 +406,16 @@ class RecordingDatabase {
     ''');
 
     await db.execute(
-      'CREATE INDEX idx_chunks_recording ON audio_chunks(recording_id)',
+      'CREATE INDEX IF NOT EXISTS idx_chunks_recording ON audio_chunks(recording_id)',
     );
     await db.execute(
-      'CREATE INDEX idx_photos_recording ON photos(recording_id)',
+      'CREATE INDEX IF NOT EXISTS idx_photos_recording ON photos(recording_id)',
     );
     await db.execute(
-      'CREATE INDEX idx_recordings_subject ON recordings(subject_id)',
+      'CREATE INDEX IF NOT EXISTS idx_recordings_subject ON recordings(subject_id)',
     );
     await db.execute(
-      'CREATE UNIQUE INDEX idx_chunks_unique '
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_unique '
       'ON audio_chunks(recording_id, sequence_number)',
     );
 
@@ -401,9 +424,7 @@ class RecordingDatabase {
     // v1 still runs before reaching the version-13 step that adds this
     // column. A migration that has shipped cannot be edited, so a fresh
     // install adds it here instead.
-    await db.execute(
-      'ALTER TABLE timetable_slots ADD COLUMN class_subject_id TEXT',
-    );
+    await _addColumn(db, 'timetable_slots', 'class_subject_id', 'TEXT');
     await _createClassPostsTable(db);
     await _seedUnsorted(db);
   }
