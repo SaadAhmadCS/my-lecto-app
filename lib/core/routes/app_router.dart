@@ -19,6 +19,7 @@ import '../../features/timetable/presentation/screens/timetable_screen.dart';
 import '../../features/transcript/presentation/screens/transcripts_screen.dart';
 import '../../features/class_space/presentation/become_cr_screen.dart';
 import '../../features/privacy/presentation/privacy_screen.dart';
+import '../../features/recording/presentation/screens/free_space_screen.dart';
 import '../../features/class_space/presentation/join_class_screen.dart';
 import '../../features/class_space/presentation/manage_class_screen.dart';
 import '../../features/onboarding/presentation/onboarding_screen.dart';
@@ -43,6 +44,7 @@ class AppRoutes {
   static const String timetable = '/timetable';
   static const String timetableImport = '/timetable-import';
   static const String privacy = '/privacy';
+  static const String freeSpace = '/free-space';
   static const String classJoin = '/class/join';
   static const String classCr = '/class/cr';
   static const String classManage = '/class/manage';
@@ -146,6 +148,10 @@ class AppRouter {
       // Both outside the shell on purpose: a screen that lives under the
       // floating nav bar shows tabs that do nothing when tapped, because the
       // push happened on the shell's own navigator.
+      GoRoute(
+        path: AppRoutes.freeSpace,
+        builder: (context, state) => const FreeSpaceScreen(),
+      ),
       GoRoute(
         path: AppRoutes.privacy,
         builder: (context, state) => const PrivacyScreen(),

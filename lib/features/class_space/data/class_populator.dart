@@ -42,6 +42,14 @@ class ClassPopulator {
   const ClassPopulator();
 
   static const _sinceKey = 'classFeedSince';
+
+  /// Lectures per request. Forty of them with their notes is a few hundred
+  /// kilobytes, which a phone on a bad connection can still finish.
+  static const _pageSize = 40;
+
+  /// How many pages one run will fetch. A whole term is caught up over two or
+  /// three launches rather than holding the first one open for a minute.
+  static const _maxPages = 5;
   static const _uuid = Uuid();
 
   /// Pull everything new and write it in.
@@ -71,31 +79,59 @@ class ClassPopulator {
     final prefs = await SharedPreferences.getInstance();
     final since = prefs.getString(_sinceKey);
 
+    var lectureCount = 0;
+    var postCount = 0;
+    final names = <String>{};
+    var from = since;
+
     try {
-      final feed = await client.rpc('my_feed', params: {'p_since': since});
-      final map = (feed as Map).cast<String, dynamic>();
+      // A page at a time. A student joining mid-term has a whole term of
+      // lectures waiting, and asking for all of it at once is a two-megabyte
+      // reply to a phone on one bar. Each page is written and remembered
+      // before the next is asked for, so a lost connection costs that page
+      // and nothing before it.
+      for (var page = 0; page < _maxPages; page++) {
+        final feed = await client.rpc(
+          'my_feed',
+          params: {'p_since': from, 'p_limit': _pageSize},
+        );
+        final map = (feed as Map).cast<String, dynamic>();
 
-      final lectures = await _takeLectures(
-        db,
-        (map['lectures'] as List? ?? const []),
-      );
-      final posts = await _takePosts(db, (map['posts'] as List? ?? const []));
+        final lectures = await _takeLectures(
+          db,
+          (map['lectures'] as List? ?? const []),
+        );
+        final posts = await _takePosts(db, (map['posts'] as List? ?? const []));
+        lectureCount += lectures.count;
+        postCount += posts.count;
+        names.addAll({...lectures.names, ...posts.names});
 
-      // Written only after both succeeded. A crash halfway means the next run
-      // fetches the same rows again, and both writes are keyed by id, so
-      // arriving twice changes nothing.
-      final now = map['now'] as String?;
-      if (now != null) await prefs.setString(_sinceKey, now);
+        // Remembered as the newest row actually received, not as "now":
+        // anything written while this page was in flight is then still ahead
+        // of the mark and arrives next time, rather than being skipped.
+        final through = (map['through'] ?? map['now']) as String?;
+        if (through == null) break;
+        await prefs.setString(_sinceKey, through);
+        from = through;
+
+        if (map['more'] != true) break;
+      }
 
       return Populated(
         subjects: subjectsAdded,
-        lectures: lectures.count,
-        posts: posts.count,
-        names: {...lectures.names, ...posts.names}.toList(),
+        lectures: lectureCount,
+        posts: postCount,
+        names: names.toList(),
       );
     } catch (e) {
+      // Whatever already landed is kept, and the mark is already past it.
       debugPrint('ClassPopulator: could not read the feed ($e)');
-      return Populated(subjects: subjectsAdded);
+      return Populated(
+        subjects: subjectsAdded,
+        lectures: lectureCount,
+        posts: postCount,
+        names: names.toList(),
+      );
     }
   }
 

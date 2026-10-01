@@ -1,10 +1,5 @@
 -- What arrives on a student's phone, and the push that tells them.
--- Run after admin_api.sql.
---
--- Two things:
---
---   my_feed(since)   everything published to my subjects since I last looked
---   notify_posted    a push when a CR announces something urgent
+-- Run after admin_api.sql. Safe to run twice.
 --
 -- The whole point of the class is that nobody has to go and look. A student
 -- opens Lecto and their tasks, quizzes, timetable and lecture notes are
@@ -12,7 +7,25 @@
 
 begin;
 
-create or replace function public.my_feed(p_since timestamptz default null)
+-- ---------------------------------------------------------------------------
+-- The feed
+-- ---------------------------------------------------------------------------
+--
+-- Returns a page at a time rather than everything.
+--
+-- A term is roughly a hundred and fifty lectures, and a lecture's notes are
+-- fifteen kilobytes, so "everything since null" is a two-megabyte reply — to
+-- a phone on one bar in a lecture theatre. It would time out, retry, and time
+-- out again, and the student would see an app that never fills in.
+--
+-- So: oldest first, capped, and the caller remembers the timestamp of the
+-- last row it actually received. `more` tells it to come straight back for
+-- the next page. Across two or three launches a new student catches up, and
+-- no single request is ever large.
+create or replace function public.my_feed(
+  p_since timestamptz default null,
+  p_limit int default 40
+)
 returns jsonb language sql security definer stable
 set search_path = public as $fn$
   with mine as (
@@ -21,64 +34,100 @@ set search_path = public as $fn$
     join public.class_subjects s on s.id = e.subject_id
     join public.classes c on c.id = s.class_id
     where e.user_id = auth.uid() and e.status = 'approved'
+  ),
+  lectures as (
+    select lp.*, m.subject_name, m.color
+    from public.lecture_posts lp
+    join mine m on m.subject_id = lp.subject_id
+    where p_since is null or lp.created_at > p_since
+    order by lp.created_at
+    limit least(greatest(coalesce(p_limit, 40), 5), 100)
+  ),
+  posts as (
+    select cp.*, m.subject_name
+    from public.class_posts cp
+    join mine m on m.subject_id = cp.subject_id
+    where p_since is null
+       or cp.created_at > p_since
+       -- An edited post has to come through again, or a corrected deadline
+       -- never reaches the phone that already has the wrong one.
+       or cp.edited_at > p_since
+    order by cp.created_at
+    limit least(greatest(coalesce(p_limit, 40), 5), 100) * 3
   )
   select jsonb_build_object(
     'lectures', coalesce((
       select jsonb_agg(
                jsonb_build_object(
-                 'id',           lp.id,
-                 'subject_id',   lp.subject_id,
-                 'subject',      m.subject_name,
-                 'color',        m.color,
-                 'lecture_date', lp.lecture_date,
-                 'title',        lp.title,
-                 'author',       lp.author_name,
-                 'author_is_me', lp.author_id = auth.uid(),
-                 'notes',        lp.notes_markdown,
-                 'minutes',      lp.minutes,
-                 'thanks',       lp.thanks,
-                 'created_at',   lp.created_at
-               )
-               order by lp.created_at
+                 'id',           l.id,
+                 'subject_id',   l.subject_id,
+                 'subject',      l.subject_name,
+                 'color',        l.color,
+                 'lecture_date', l.lecture_date,
+                 'title',        l.title,
+                 'author',       l.author_name,
+                 'author_is_me', l.author_id = auth.uid(),
+                 'notes',        l.notes_markdown,
+                 'minutes',      l.minutes,
+                 'thanks',       l.thanks,
+                 'created_at',   l.created_at
+               ) order by l.created_at
              )
-      from public.lecture_posts lp
-      join mine m on m.subject_id = lp.subject_id
-      where p_since is null or lp.created_at > p_since
+      from lectures l
     ), '[]'::jsonb),
 
     'posts', coalesce((
       select jsonb_agg(
                jsonb_build_object(
-                 'id',         cp.id,
-                 'subject_id', cp.subject_id,
-                 'subject',    m.subject_name,
-                 'kind',       cp.kind,
-                 'title',      cp.title,
-                 'body',       cp.body,
-                 'due_at',     cp.due_at,
-                 'author',     cp.author_name,
-                 'urgent',     cp.urgent,
-                 'created_at', cp.created_at,
-                 -- An edited post has to come through again, or a corrected
-                 -- deadline never reaches the phone that already has the
-                 -- wrong one.
-                 'edited_at',  cp.edited_at
-               )
-               order by cp.created_at
+                 'id',         p.id,
+                 'subject_id', p.subject_id,
+                 'subject',    p.subject_name,
+                 'kind',       p.kind,
+                 'title',      p.title,
+                 'body',       p.body,
+                 'due_at',     p.due_at,
+                 'author',     p.author_name,
+                 'urgent',     p.urgent,
+                 'created_at', p.created_at,
+                 'edited_at',  p.edited_at
+               ) order by p.created_at
              )
-      from public.class_posts cp
-      join mine m on m.subject_id = cp.subject_id
-      where p_since is null
-         or cp.created_at > p_since
-         or cp.edited_at > p_since
+      from posts p
     ), '[]'::jsonb),
 
+    -- The newest thing in this page. The caller stores it and asks again
+    -- from there, so nothing is skipped and nothing is fetched twice.
+    'through', greatest(
+      coalesce((select max(created_at) from lectures), p_since),
+      coalesce((select max(greatest(created_at, coalesce(edited_at,
+                 created_at))) from posts), p_since)
+    ),
+    'more', (select count(*) from lectures)
+            >= least(greatest(coalesce(p_limit, 40), 5), 100),
     'now', now()
   );
 $fn$;
 
-revoke all on function public.my_feed(timestamptz) from public;
-grant execute on function public.my_feed(timestamptz) to authenticated;
+revoke all on function public.my_feed(timestamptz, int) from public;
+grant execute on function public.my_feed(timestamptz, int) to authenticated;
+
+-- The feed filters on when something was written, across every subject a
+-- student takes. The per-subject indexes do not help that.
+create index if not exists idx_lecture_posts_created
+  on public.lecture_posts (created_at);
+create index if not exists idx_class_posts_created
+  on public.class_posts (created_at);
+create index if not exists idx_class_posts_edited
+  on public.class_posts (edited_at) where edited_at is not null;
+
+-- Every policy asks "is this person approved for this subject", which reads
+-- by user first.
+create index if not exists idx_enrollments_user_status
+  on public.enrollments (user_id, status);
+
+-- A CR's class manager reads every subject of one class.
+create index if not exists idx_class_subjects_class
+  on public.class_subjects (class_id);
 
 -- ---------------------------------------------------------------------------
 -- The push
@@ -148,9 +197,4 @@ commit;
 -- ---------------------------------------------------------------------------
 -- Point the trigger at the push function
 -- ---------------------------------------------------------------------------
--- Already set if you ran push_config.sql before. Otherwise:
---
---   insert into public.push_config (key, value) values
---     ('function_url', 'https://<project>.supabase.co/functions/v1/notify-class'),
---     ('secret', '<the same string as LECTO_PUSH_SECRET>')
---   on conflict (key) do update set value = excluded.value;
+-- See push_config.sql.

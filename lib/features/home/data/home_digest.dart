@@ -241,11 +241,36 @@ class HomeDigestBuilder {
   /// at once and refresh quietly rather than flash a loading state.
   static HomeDigest? last;
 
+  /// Notes already read, keyed by lecture.
+  ///
+  /// Every build of this digest parsed every lecture's notes again, including
+  /// the hundred that had not changed since the last build. By the end of a
+  /// term that is half a megabyte of markdown re-read on the UI thread each
+  /// time Home comes into view, for an answer that was already known.
+  ///
+  /// The markdown's own hash is the version: if a lecture's notes change at
+  /// all, it is parsed again, and if they do not, it never is.
+  static final Map<String, ({int hash, ParsedNotes notes})> _readAlready = {};
+
+  /// Forget everything parsed. For tests, and for after a bulk delete.
+  @visibleForTesting
+  static void forgetParsed() => _readAlready.clear();
+
   /// "2026-10-06" — the stored shape a parsed deadline would have had.
   static String _dayOf(DateTime when) =>
       '${when.year.toString().padLeft(4, '0')}-'
       '${when.month.toString().padLeft(2, '0')}-'
       '${when.day.toString().padLeft(2, '0')}';
+
+  /// Parse a lecture's notes, or hand back the last time they were parsed.
+  static ParsedNotes _parse(String id, String markdown) {
+    final hash = markdown.hashCode;
+    final already = _readAlready[id];
+    if (already != null && already.hash == hash) return already.notes;
+    final fresh = NotesParser.parse(markdown);
+    _readAlready[id] = (hash: hash, notes: fresh);
+    return fresh;
+  }
 
   Future<HomeDigest> build() async {
     try {
@@ -262,7 +287,7 @@ class HomeDigestBuilder {
         final markdown = recording['notesMarkdown'] as String?;
         if (markdown == null || markdown.isEmpty) continue;
 
-        final parsed = NotesParser.parse(markdown);
+        final parsed = _parse(id, markdown);
         final title = recording['title'] as String? ?? 'Recording';
         final subjectMap = recording['subject'] as Map<String, dynamic>?;
         final subject = subjectMap?['name'] as String?;
@@ -401,6 +426,11 @@ class HomeDigestBuilder {
           );
         }
       }
+
+      // A lecture that has been deleted should not keep its notes in memory
+      // for the rest of the session.
+      final live = {for (final r in recordings) r['id'] as String};
+      _readAlready.removeWhere((id, _) => !live.contains(id));
 
       return last = HomeDigest(
         tasks: tasks,

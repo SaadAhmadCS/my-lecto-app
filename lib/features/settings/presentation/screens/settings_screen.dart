@@ -18,6 +18,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../../../core/errors/error_messages.dart';
 import '../../../../core/services/audio_merge_service.dart';
+import '../../../recording/data/services/audio_cleanup_service.dart';
 import '../../../../core/services/feedback_service.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../../core/constants/transcription_language.dart';
@@ -122,7 +123,7 @@ class SettingsScreen extends StatelessWidget {
             ),
             _buildSection(
               title: 'Storage',
-              children: const [_ClearCacheTile()],
+              children: const [_FreeSpaceTile(), _ClearCacheTile()],
             ),
 
             if (kDebugMode)
@@ -635,6 +636,53 @@ class _BecomeCrTileState extends State<_BecomeCrTile> {
       },
     );
   }
+}
+
+/// How much lecture audio could go, without losing a single lecture.
+class _FreeSpaceTile extends StatefulWidget {
+  const _FreeSpaceTile();
+
+  @override
+  State<_FreeSpaceTile> createState() => _FreeSpaceTileState();
+}
+
+class _FreeSpaceTileState extends State<_FreeSpaceTile> {
+  static final _lastBytes = _Last<int>();
+  static final _lastCount = _Last<int>();
+
+  int _bytes = _lastBytes.or(0);
+  int _count = _lastCount.or(0);
+
+  @override
+  void initState() {
+    super.initState();
+    _measure();
+  }
+
+  Future<void> _measure() async {
+    final lectures = await const AudioCleanupService().freeable();
+    if (!mounted) return;
+    setState(() {
+      _bytes = _lastBytes.remember(lectures.fold(0, (sum, l) => sum + l.bytes));
+      _count = _lastCount.remember(lectures.length);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => _SettingsTile(
+    icon: Icons.sd_storage_rounded,
+    color: AppColors.inkMint,
+    title: 'Free up space',
+    subtitle: _bytes == 0
+        ? 'No lecture audio is taking up room'
+        : '${AudioCleanupService.size(_bytes)} of audio from $_count '
+              '${_count == 1 ? 'lecture' : 'lectures'} · notes are kept',
+    onTap: () async {
+      Feel.select();
+      await context.push(AppRoutes.freeSpace);
+      await _measure();
+    },
+  );
 }
 
 /// The way in to the study plan, showing what today asks of you.
