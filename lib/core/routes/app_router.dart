@@ -11,15 +11,25 @@ import '../../features/settings/presentation/screens/settings_screen.dart';
 import '../../features/home/presentation/screens/quizzes_screen.dart';
 import '../../features/subjects/presentation/screens/subject_detail_screen.dart';
 import '../../features/subjects/presentation/screens/subjects_screen.dart';
+import '../../features/study_time/presentation/study_time_screen.dart';
+import '../../features/study_time/services/study_reminder_service.dart';
+import '../di/service_locator.dart';
 import '../../features/timetable/presentation/screens/timetable_import_screen.dart';
 import '../../features/timetable/presentation/screens/timetable_screen.dart';
 import '../../features/transcript/presentation/screens/transcripts_screen.dart';
+import '../../features/class_space/presentation/become_cr_screen.dart';
+import '../../features/privacy/presentation/privacy_screen.dart';
+import '../../features/class_space/presentation/join_class_screen.dart';
+import '../../features/class_space/presentation/manage_class_screen.dart';
+import '../../features/onboarding/presentation/onboarding_screen.dart';
+import '../telemetry/screen_observer.dart';
 import '../../shared/widgets/app_scaffold.dart';
 
 /// Route names as constants for type-safe navigation.
 class AppRoutes {
   AppRoutes._();
 
+  static const String onboarding = '/welcome';
   static const String home = '/home';
   static const String subjects = '/subjects';
   static const String subjectDetail = '/subjects/:id';
@@ -32,6 +42,11 @@ class AppRoutes {
   static const String calendar = '/calendar';
   static const String timetable = '/timetable';
   static const String timetableImport = '/timetable-import';
+  static const String privacy = '/privacy';
+  static const String classJoin = '/class/join';
+  static const String classCr = '/class/cr';
+  static const String classManage = '/class/manage';
+  static const String studyTime = '/study-time';
   static const String examPrep = '/exam-prep';
 
   /// Exam prep, optionally opened on a course and an announced exam.
@@ -63,9 +78,14 @@ class AppRouter {
   static GlobalKey<NavigatorState> get navigatorKey => _rootNavigatorKey;
   static final _shellNavigatorKey = GlobalKey<NavigatorState>();
 
-  static GoRouter router() => GoRouter(
+  /// [initialLocation] is Home for a returning user and onboarding on a
+  /// first run; main decides which, because only it has read the flag.
+  static GoRouter router({String initialLocation = AppRoutes.home}) => GoRouter(
     navigatorKey: _rootNavigatorKey,
-    initialLocation: AppRoutes.home,
+    initialLocation: initialLocation,
+    // Records which screens get opened and which get backed straight out of.
+    // Inert without consent, like everything else in there.
+    observers: [ScreenObserver()],
     routes: [
       ShellRoute(
         navigatorKey: _shellNavigatorKey,
@@ -116,8 +136,36 @@ class AppRouter {
         builder: (context, state) => const TimetableScreen(),
       ),
       GoRoute(
+        path: AppRoutes.onboarding,
+        builder: (context, state) => const OnboardingScreen(),
+      ),
+      GoRoute(
         path: AppRoutes.timetableImport,
         builder: (context, state) => const TimetableImportScreen(),
+      ),
+      // Both outside the shell on purpose: a screen that lives under the
+      // floating nav bar shows tabs that do nothing when tapped, because the
+      // push happened on the shell's own navigator.
+      GoRoute(
+        path: AppRoutes.privacy,
+        builder: (context, state) => const PrivacyScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.classJoin,
+        builder: (context, state) => const JoinClassScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.classCr,
+        builder: (context, state) => const BecomeCrScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.classManage,
+        builder: (context, state) => const ManageClassScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.studyTime,
+        builder: (context, state) =>
+            StudyTimeScreen(reminders: sl<StudyReminderService>()),
       ),
       GoRoute(
         path: AppRoutes.examPrep,

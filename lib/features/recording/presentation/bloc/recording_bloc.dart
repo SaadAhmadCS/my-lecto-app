@@ -4,6 +4,9 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+
+import '../../../../core/telemetry/telemetry.dart';
+import '../../../../core/telemetry/telemetry_events.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../../core/errors/error_messages.dart';
@@ -156,9 +159,22 @@ class RecordingBloc extends Bloc<RecordingBlocEvent, RecordingBlocState> {
     }
 
     // startRecording reports permission/storage failures via an error event
-    if (!_recorderService.isRecording) return;
+    if (!_recorderService.isRecording) {
+      unawaited(
+        Telemetry.i.record(Ev.recordingFailed, {'reason': 'did_not_start'}),
+      );
+      return;
+    }
 
     emit(RecordingInProgress(recordingId: recordingId));
+    unawaited(
+      Telemetry.i.record(Ev.recordingStarted, {
+        // An unfiled recording is the one that later has no subject to sort
+        // itself into, so whether it started with one is worth knowing.
+        'has_subject': event.subjectId.isNotEmpty,
+        'named': event.title != null,
+      }),
+    );
 
     // The monitor's first reading usually lands before this state exists and
     // is dropped, which left the bar at "Unknown" until the next poll 30s on.
@@ -243,11 +259,20 @@ class RecordingBloc extends Bloc<RecordingBlocEvent, RecordingBlocState> {
     _storageSub?.cancel();
 
     if (result == null) {
+      unawaited(
+        Telemetry.i.record(Ev.recordingFailed, {'reason': 'no_result_on_stop'}),
+      );
       emit(const RecordingIdle());
       return;
     }
 
     final durationMs = result.totalDuration.inMilliseconds;
+    unawaited(
+      Telemetry.i.record(Ev.recordingStopped, {
+        'seconds': result.totalDuration.inSeconds,
+        'chunks': result.totalChunks,
+      }),
+    );
 
     // If the final chunk wasn't picked up by the stream listener,
     // enqueue it manually.

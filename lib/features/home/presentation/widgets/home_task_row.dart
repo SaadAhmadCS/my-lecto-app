@@ -9,6 +9,18 @@ import '../../data/home_digest.dart';
 ///
 /// Tapping the row opens the lecture it came from; tapping the circle ticks
 /// the task when [onToggle] is given.
+/// Just the first name.
+///
+/// The row has one line for the course and the person, and a course name like
+/// "Advanced Database Systems" leaves about four characters for the name —
+/// enough for "Saa…", which tells nobody anything. A first name fits, and it
+/// is what a classmate would say out loud anyway.
+String _firstName(String full) {
+  final trimmed = full.trim();
+  final space = trimmed.indexOf(' ');
+  return space == -1 ? trimmed : trimmed.substring(0, space);
+}
+
 class HomeTaskRow extends StatelessWidget {
   final HomeTask task;
   final VoidCallback onTap;
@@ -106,7 +118,15 @@ class HomeTaskRow extends StatelessWidget {
                           const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              task.subjectName ?? task.recordingTitle,
+                              // Who announced it, when a CR did. A deadline is
+                              // worth more when it is attributed: "Sana posted
+                              // this" can be checked, and an anonymous one
+                              // cannot — which is the whole difference from a
+                              // message forwarded through three group chats.
+                              task.fromClass && task.postedBy != null
+                                  ? '${task.subjectName ?? task.recordingTitle}'
+                                        ' · ${_firstName(task.postedBy!)}'
+                                  : task.subjectName ?? task.recordingTitle,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -183,7 +203,9 @@ class _Tick extends StatelessWidget {
   Widget build(BuildContext context) {
     final circle = AnimatedContainer(
       duration: Motion.base,
-      curve: Motion.pop,
+      // A border's width is lerped here, which an overshoot would drive
+      // negative as the tick fills in.
+      curve: Motion.shape,
       width: 24,
       height: 24,
       alignment: Alignment.center,

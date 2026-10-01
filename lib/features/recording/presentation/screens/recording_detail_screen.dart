@@ -12,9 +12,15 @@ import '../../../../core/errors/error_messages.dart';
 import '../../../../core/routes/app_router.dart';
 import '../../../../core/services/ai_share_service.dart';
 import '../../../../core/services/notes_parser.dart';
+import '../../../class_space/data/class_models.dart';
+import '../../../class_space/data/class_server.dart';
+import '../../../class_space/data/lecture_posts_repo.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_spacing.dart';
+import '../../../../core/di/service_locator.dart';
 import '../../../../core/ui/motion.dart';
+import '../../../study_time/data/study_backlog.dart';
+import '../../../study_time/services/study_reminder_service.dart';
 import '../../../../shared/widgets/export_options_sheet.dart';
 import '../../../../shared/widgets/primary_pill_button.dart';
 import '../../../../shared/widgets/recording_card.dart';
@@ -26,6 +32,8 @@ import '../widgets/paste_notes_sheet.dart';
 import '../widgets/recording_audio_player.dart';
 import '../widgets/structured_notes_view.dart';
 import '../widgets/lecture_parts_sheet.dart';
+import '../../../../core/telemetry/telemetry.dart';
+import '../../../../core/telemetry/telemetry_events.dart';
 import '../widgets/transcript_search.dart';
 
 /// One recording: its notes, its study guide and its audio.
@@ -54,6 +62,11 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
     dao: _dao,
   );
   ParsedNotes? _localNotes;
+
+  /// Whether this lecture already had notes when the screen opened. Time to
+  /// notes is only meaningful for the first set; pasting a better reply a
+  /// week later is not a slower app.
+  bool _notesExistedBefore = false;
   bool _isSharing = false;
 
   /// Sends the player to where a line of the notes was said.
@@ -91,6 +104,10 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   int get _wordCount =>
       RegExp(r'\S+').allMatches(_studyGuide ?? _transcriptContent ?? '').length;
   bool _isLoading = true;
+
+  /// Whether this lecture has been gone over. Clearing it is what takes the
+  /// lecture out of the study reminder.
+  bool _studied = false;
   String? _error;
   late String _title = widget.title;
   Map<String, dynamic>? _subject;
@@ -114,6 +131,41 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
       if (_tabController.indexIsChanging) Feel.select();
     });
     _load();
+    _loadStudied();
+  }
+
+  Future<void> _loadStudied() async {
+    final studied = await StudyBacklog.isStudied(widget.recordingId);
+    if (mounted) setState(() => _studied = studied);
+  }
+
+  Future<void> _toggleStudied() async {
+    Feel.select();
+    final next = !_studied;
+    setState(() => _studied = next);
+    await StudyBacklog.setStudied(widget.recordingId, next);
+    final recordedAt = _recordedAt;
+    if (next && recordedAt != null) {
+      // How long a lecture sat before anyone went back to it. The gap between
+      // recording and studying is the pile-up the app exists to prevent, so
+      // it is the number that says whether it is working.
+      unawaited(
+        Telemetry.i.record(Ev.lectureMarkedStudied, {
+          'age_days': DateTime.now().difference(recordedAt).inDays,
+          'has_notes': _localNotes != null,
+        }),
+      );
+    }
+    // The nudges name what is left, so they are rebuilt as soon as that
+    // changes rather than waiting for the next launch.
+    await sl<StudyReminderService>().reschedule();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(next ? 'Marked as studied' : 'Back on the study list'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   /// Load everything this recording has. There is nowhere else to look.
@@ -130,6 +182,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
       setState(() {
         if (notes != null) {
           _localNotes = NotesParser.parse(notes.notesMarkdown);
+          _notesExistedBefore = true;
           _summaryContent = notes.notesMarkdown;
           _transcriptContent ??= notes.transcriptMarkdown;
         }
@@ -230,7 +283,25 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         ),
         subjectLabel: '$_title · ${part.label}',
       );
-      if (shared && mounted) setState(() => _sharedParts.add(part.index));
+      if (shared) {
+        // The first part leaving is the start of the flow; the rest are
+        // progress through it.
+        if (_sharedParts.isEmpty) {
+          unawaited(
+            Telemetry.i.record(Ev.shareStarted, {
+              'parts': _parts.length,
+              'minutes': _duration?.inMinutes ?? 0,
+            }),
+          );
+        }
+        unawaited(
+          Telemetry.i.record(Ev.sharePartCompleted, {
+            'index': part.index,
+            'parts': _parts.length,
+          }),
+        );
+        if (mounted) setState(() => _sharedParts.add(part.index));
+      }
       return shared;
     } catch (e) {
       _showSnack(ErrorMessages.from(e, action: 'share this part'));
@@ -257,6 +328,60 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
     );
   }
 
+  /// What happened when notes finally landed.
+  ///
+  /// [Ev.timeToNotes] is the headline: a recording is worth nothing until it
+  /// is notes, and the hours in between are the part of the product that can
+  /// actually be improved. It is only recorded the first time, so redoing a
+  /// lecture does not restart the clock.
+  Future<void> _recordNotesSaved({
+    required ParsedNotes parsed,
+    required int chars,
+    required bool addedToExisting,
+  }) async {
+    await Telemetry.i.record(Ev.notesPasted, {
+      'chars': chars,
+      'structured': parsed.isStructured,
+      'has_transcript': parsed.hasTranscript,
+      'added_to_existing': addedToExisting,
+      'parts': _parts.length,
+    });
+
+    if (_notesExistedBefore) return;
+    _notesExistedBefore = true;
+
+    // Without a recording time there is no gap to measure, and a guess would
+    // quietly skew the one number this is all for.
+    final recordedAt = _recordedAt;
+    if (recordedAt == null) return;
+    final seconds = DateTime.now().difference(recordedAt).inSeconds;
+    if (seconds <= 0) return;
+
+    await Telemetry.i.record(Ev.timeToNotes, {
+      'seconds': seconds,
+      'lecture_minutes': _duration?.inMinutes ?? 0,
+      'parts': _parts.length,
+    });
+  }
+
+  /// Shared it to the AI, never pasted anything back, and left.
+  ///
+  /// Recorded on the way out rather than at a tap, because giving up does not
+  /// have a button. Only counted when this visit did the sharing, so coming
+  /// back to a half-finished lecture is not reported as a fresh failure.
+  void _recordShareAbandonedIfSo() {
+    if (_sharedParts.isEmpty) return;
+    if (_pastedParts.isNotEmpty) return;
+    if (_localNotes != null) return;
+    unawaited(
+      Telemetry.i.record(Ev.shareAbandoned, {
+        'at_part': _sharedParts.length,
+        'parts': _parts.length,
+        'minutes': _duration?.inMinutes ?? 0,
+      }),
+    );
+  }
+
   /// Take the AI's reply off the clipboard and turn it into this recording's
   /// notes.
   ///
@@ -268,10 +393,19 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
     final text = NotesParser.untickAll(data?.text?.trim() ?? '');
 
     if (text.isEmpty) {
+      unawaited(
+        Telemetry.i.record(Ev.notesParseFailed, {'reason': 'clipboard_empty'}),
+      );
       _showSnack('Copy your AI\'s reply first, then tap Paste notes.');
       return false;
     }
     if (text.length < 40) {
+      unawaited(
+        Telemetry.i.record(Ev.notesParseFailed, {
+          'reason': 'too_short',
+          'chars': text.length,
+        }),
+      );
       _showSnack('That looks too short to be a set of notes.');
       return false;
     }
@@ -313,6 +447,14 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         _error = null;
       });
 
+      unawaited(
+        _recordNotesSaved(
+          parsed: parsed,
+          chars: text.length,
+          addedToExisting: addToExisting,
+        ),
+      );
+
       _showSnack(
         !parsed.isStructured
             ? 'Notes saved, though they did not follow the expected format.'
@@ -353,6 +495,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
 
   @override
   void dispose() {
+    _recordShareAbandonedIfSo();
     _tabController.dispose();
     _searchController.dispose();
     _guideProgress.dispose();
@@ -481,8 +624,127 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         _shareToAiApp();
       case _DetailAction.pasteNotes:
         _pasteNotesFromClipboard();
+      case _DetailAction.shareWithClass:
+        _shareWithClass();
       case _DetailAction.delete:
         _deleteRecording();
+    }
+  }
+
+  /// The class subject this lecture belongs to, if the class has one.
+  ///
+  /// Matched by name: the lecture is filed under a folder on this phone, which
+  /// the class server has never heard of.
+  EnrolledSubject? get _classSubject =>
+      const LecturePostsRepo().subjectFor(_subject?['name'] as String?);
+
+  /// Send this lecture's notes to everyone who takes the subject.
+  ///
+  /// Notes only — never the recording. Audio is hundreds of megabytes, and
+  /// passing a teacher's actual voice around is a different question from
+  /// sharing the notes somebody made from it.
+  Future<void> _shareWithClass() async {
+    final notes = _summaryContent;
+    final subject = _classSubject;
+    if (notes == null || subject == null) return;
+
+    final when = _recordedAt ?? DateTime.now();
+    final messenger = ScaffoldMessenger.of(context);
+
+    // Asked before anything is written, and before the confirmation, so the
+    // answer to "has somebody already done this?" arrives while it can still
+    // save an evening rather than after one.
+    final already = await const LecturePostsRepo().alreadyPosted(
+      subjectId: subject.subjectId,
+      lectureDate: when,
+    );
+    if (!mounted) return;
+
+    if (already != null && !already.authorIsMe) {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: const Text('Already done'),
+          content: Text(
+            '${already.author} posted this lecture for '
+            '${subject.name} already, so your class has it. '
+            'Thanks for stepping up — nothing else needed.',
+            style: const TextStyle(fontSize: 14, height: 1.5),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Got it'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    final replacing = already != null && already.authorIsMe;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: AppColors.surface,
+        title: Text(replacing ? 'Replace your notes?' : 'Share these notes?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              replacing
+                  ? 'Everyone who takes ${subject.name} will see this version '
+                        'instead of the one you posted.'
+                  : 'Everyone who takes ${subject.name} gets these notes, with '
+                        'your name on them — and the tasks and quizzes in them '
+                        'turn up in their app.',
+              style: const TextStyle(fontSize: 14, height: 1.5),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'The recording itself is not shared — only the notes.',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(replacing ? 'Replace' : 'Share'),
+          ),
+        ],
+      ),
+    );
+    if (go != true || !mounted) return;
+
+    try {
+      await const LecturePostsRepo().publish(
+        subjectId: subject.subjectId,
+        lectureDate: when,
+        title: _title,
+        // The stored notes keep section names as plain lines, which renders
+        // as one unbroken wall of text for whoever reads them. Putting the
+        // markdown headings back is what makes them scannable.
+        notesMarkdown: NotesParser.withMarkdownHeadings(notes),
+        hasTranscript: (_transcriptContent ?? '').trim().isNotEmpty,
+        minutes: _duration?.inMinutes,
+      );
+      Feel.done();
+      messenger.showSnackBar(
+        SnackBar(content: Text('Sent to everyone taking ${subject.name}')),
+      );
+    } on ClassError catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(e.message)));
     }
   }
 
@@ -705,6 +967,18 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                         title: Text('Move to…'),
                       ),
                     ),
+                    // Only offered once there are notes worth reading, and
+                    // only to somebody actually in a class.
+                    // Only once there are notes worth reading, and only for
+                    // a subject the class actually shares.
+                    if (_summaryContent != null && _classSubject != null)
+                      const PopupMenuItem(
+                        value: _DetailAction.shareWithClass,
+                        child: ListTile(
+                          leading: Icon(Icons.groups_rounded),
+                          title: Text('Share with class'),
+                        ),
+                      ),
                     if (_processingStatus == RecordingFeed.ready &&
                         (_summaryContent != null || _transcriptContent != null))
                       const PopupMenuItem(
@@ -918,6 +1192,52 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                   '${_localNotes!.quizzes.length} '
                   'quiz${_localNotes!.quizzes.length == 1 ? '' : 'zes'}',
                 ),
+              // Ticking this is what clears the lecture from the study
+              // reminder, so it sits with the other facts about the lecture
+              // rather than being buried in a menu.
+              GestureDetector(
+                onTap: _toggleStudied,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _studied
+                        ? AppColors.success
+                        : AppColors.surfaceMuted,
+                    borderRadius: BorderRadius.circular(100),
+                    border: Border.all(
+                      color: _studied ? AppColors.success : AppColors.border,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _studied
+                            ? Icons.check_circle_rounded
+                            : Icons.circle_outlined,
+                        size: 13,
+                        color: _studied
+                            ? AppColors.textOnPrimary
+                            : AppColors.textSecondary,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        _studied ? 'Studied' : 'Mark studied',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: _studied
+                              ? AppColors.textOnPrimary
+                              : AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
               // The quickest way to a PDF, where the eye already is.
               if (_summaryContent != null)
                 GestureDetector(
@@ -1418,6 +1738,7 @@ enum _DetailAction {
   shareToAi,
   shareInParts,
   pasteNotes,
+  shareWithClass,
   delete,
 }
 

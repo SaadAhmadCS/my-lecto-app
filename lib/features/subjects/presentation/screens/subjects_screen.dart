@@ -247,7 +247,11 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
               physics: const NeverScrollableScrollPhysics(),
               mainAxisSpacing: 12,
               crossAxisSpacing: 12,
-              childAspectRatio: 0.9,
+              // A grid cell's height comes from its width, so the ratio has
+              // to give way as the phone's font grows — otherwise the course
+              // name and the next class no longer fit in the square.
+              childAspectRatio:
+                  0.9 / MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.3),
               children: [
                 for (var i = 0; i < tiles.length; i++)
                   Appear(

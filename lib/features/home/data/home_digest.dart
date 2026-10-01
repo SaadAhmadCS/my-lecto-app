@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../../core/services/notes_parser.dart';
 import '../../recording/data/local/recording_dao.dart';
+import '../../class_space/data/class_posts_dao.dart';
 import '../../recording/data/local/recording_database.dart';
 import '../../recording/data/local/recording_feed.dart';
 import '../../subjects/data/subject_dao.dart';
@@ -77,6 +78,16 @@ class HomeTask {
   /// from outside the notes screen.
   final int? lineIndex;
 
+  /// Set when this came from a class representative rather than out of a
+  /// lecture's notes. Holds the announcement's id, so ticking it off writes
+  /// to the right row — and the row is this phone's own, because one student
+  /// finishing an assignment must not tick it off for the other thirty-nine.
+  final String? postId;
+
+  /// Who announced it. Shown because a deadline is worth more when it is
+  /// attributed: "Sana posted this" is checkable, and an anonymous one is not.
+  final String? postedBy;
+
   const HomeTask({
     required this.text,
     required this.done,
@@ -88,7 +99,12 @@ class HomeTask {
     this.lineIndex,
     this.isAssignment = false,
     this.details,
+    this.postId,
+    this.postedBy,
   });
+
+  /// Announced by a CR, rather than found in a lecture.
+  bool get fromClass => postId != null;
 
   bool get isDueToday {
     final due = dueAt;
@@ -213,6 +229,12 @@ class HomeDigestBuilder {
   /// at once and refresh quietly rather than flash a loading state.
   static HomeDigest? last;
 
+  /// "2026-10-06" — the stored shape a parsed deadline would have had.
+  static String _dayOf(DateTime when) =>
+      '${when.year.toString().padLeft(4, '0')}-'
+      '${when.month.toString().padLeft(2, '0')}-'
+      '${when.day.toString().padLeft(2, '0')}';
+
   Future<HomeDigest> build() async {
     try {
       final subjects = await _subjects.listSubjects();
@@ -318,6 +340,49 @@ class HomeDigestBuilder {
               subjectId: subjectMap?['id'] as String?,
               subjectName: subject,
               subjectColor: subjectColor,
+            ),
+          );
+        }
+      }
+
+      // What the CRs announced. These are not part of any lecture — a CR
+      // posts an assignment on Tuesday for a course that last met Monday —
+      // so they come from their own table and join the same two lists.
+      for (final post in await const ClassPostsDao().all()) {
+        if (post.isWork) {
+          tasks.add(
+            HomeTask(
+              text: post.title,
+              done: post.done,
+              // No lecture to open; the task opens the announcement instead.
+              recordingId: '',
+              recordingTitle: post.subjectName ?? 'Your class',
+              subjectName: post.subjectName,
+              subjectColor: post.subjectColor,
+              dueAt: post.done ? null : post.dueAt,
+              isAssignment: post.kind == 'assignment',
+              details: post.body,
+              postId: post.id,
+              postedBy: post.author,
+            ),
+          );
+        }
+        final due = post.dueAt;
+        if (due != null && !post.done) {
+          upcoming.add(
+            UpcomingItem(
+              title: post.title,
+              date: due,
+              rawDate: _dayOf(due),
+              kind: post.kind == 'quiz'
+                  ? UpcomingKind.quiz
+                  : UpcomingKind.from(post.kind),
+              recordingId: '',
+              recordingTitle: post.subjectName ?? 'Your class',
+              subjectId: post.subjectId,
+              subjectName: post.subjectName,
+              subjectColor: post.subjectColor,
+              details: post.body,
             ),
           );
         }

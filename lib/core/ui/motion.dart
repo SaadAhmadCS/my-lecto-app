@@ -24,7 +24,19 @@ class Motion {
   static const Curve enter = Curves.easeOutCubic;
 
   /// A little overshoot, for something that should feel springy.
+  ///
+  /// Only ever drive a *transform* with this — a scale, a slide, a rotation.
+  /// See [shape] for why it must not drive a decoration.
   static const Curve pop = Curves.easeOutBack;
+
+  /// The springy feeling, for anything that animates a shape.
+  ///
+  /// An overshooting curve hands Flutter a `t` above 1 (and, on the way out,
+  /// below 0), and lerping a decoration multiplies its parts by that number:
+  /// a shadow's blur or a border's width goes negative and the frame throws,
+  /// which is a red screen in debug and a missing widget in release. Shapes
+  /// therefore land on a curve that stays inside 0…1.
+  static const Curve shape = Curves.easeOutCubic;
 
   /// How long each item waits behind the one before it in a list.
   static const Duration stagger = Duration(milliseconds: 55);

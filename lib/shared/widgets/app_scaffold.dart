@@ -182,8 +182,9 @@ class _NavItem extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         child: AnimatedContainer(
           duration: Motion.base,
-          // A touch of overshoot as the coral square lands under the icon.
-          curve: Motion.pop,
+          // The square carries a shadow, so it lands on the safe curve; the
+          // icon inside it keeps the overshoot.
+          curve: Motion.shape,
           width: 48,
           height: 44,
           alignment: Alignment.center,

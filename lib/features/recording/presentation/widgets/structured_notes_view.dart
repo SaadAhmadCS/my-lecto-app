@@ -701,7 +701,7 @@ class _TaskTile extends StatelessWidget {
                   checked: task.done,
                   child: AnimatedContainer(
                     duration: Motion.base,
-                    curve: Motion.pop,
+                    curve: Motion.shape,
                     width: 24,
                     height: 24,
                     decoration: BoxDecoration(

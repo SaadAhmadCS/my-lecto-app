@@ -8,6 +8,7 @@ import '../../features/recording/data/services/recording_recovery_service.dart';
 import '../../features/recording/data/services/storage_monitor_service.dart';
 import '../../features/subjects/data/subject_dao.dart';
 import '../../features/timetable/data/timetable_dao.dart';
+import '../../features/study_time/services/study_reminder_service.dart';
 import '../../features/timetable/services/class_reminder_service.dart';
 import '../permissions/permission_service.dart';
 import '../services/notification_service.dart';
@@ -49,6 +50,14 @@ Future<void> initServiceLocator() async {
   sl.registerLazySingleton<TimetableDao>(() => TimetableDao());
   sl.registerLazySingleton<ClassReminderService>(
     () => ClassReminderService(
+      notifications: sl<NotificationService>(),
+      timetable: sl<TimetableDao>(),
+    ),
+  );
+
+  // === Study time ===
+  sl.registerLazySingleton<StudyReminderService>(
+    () => StudyReminderService(
       notifications: sl<NotificationService>(),
       timetable: sl<TimetableDao>(),
     ),

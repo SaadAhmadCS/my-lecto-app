@@ -131,6 +131,126 @@ Today we look at eigenvalues and eigenvectors in some depth, carefully.
       expect(lectures[1].examHintCount, 1);
     });
 
+    test('the prompt never claims transcripts the pack does not carry', () {
+      // Every lecture recorded since the study guide replaced the transcript
+      // has none. Telling the AI it has "the teacher's own words" over a file
+      // without any is an invitation to invent some.
+      final withoutTranscripts = [
+        PrepLecture(
+          id: 'x',
+          title: 'Week 1',
+          recordedAt: DateTime(2026, 9, 1),
+          notesMarkdown: '## Summary\nEigenvalues.\n',
+        ),
+      ];
+
+      expect(
+        ExamPrepService.packHasTranscripts(
+          withoutTranscripts,
+          includeTranscripts: true,
+        ),
+        isFalse,
+        reason: 'asking for transcripts is not the same as having them',
+      );
+
+      final prompt = ExamPrepService.buildPrompt(
+        course: 'Linear Algebra',
+        exam: const PrepExam(title: 'Quiz'),
+        lectureCount: 1,
+        includeTranscripts: ExamPrepService.packHasTranscripts(
+          withoutTranscripts,
+          includeTranscripts: true,
+        ),
+      );
+      expect(prompt, isNot(contains('transcripts')));
+      expect(prompt, isNot(contains('actually said')));
+    });
+
+    test('the prompt does say so when transcripts are there', () {
+      expect(
+        ExamPrepService.packHasTranscripts(
+          lectures.take(2).toList(),
+          includeTranscripts: true,
+        ),
+        isTrue,
+      );
+      expect(
+        ExamPrepService.packHasTranscripts(
+          lectures.take(2).toList(),
+          includeTranscripts: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('what a CR posted goes in, labelled and attributed', () {
+      // This used to come out of the course's WhatsApp group. The CR typing
+      // it into the app is the same person saying the same thing, except it
+      // arrives with a kind and a due date, so the pack can call it a viva
+      // rather than quoting a line of chat.
+      final pack = ExamPrepService.buildPack(
+        course: 'Advanced Database Systems',
+        exam: const PrepExam(title: 'Quiz'),
+        lectures: lectures.take(1).toList(),
+        includeTranscripts: false,
+        posted: [
+          PostedNote(
+            author: 'Athar Mustafa Hussain',
+            kind: 'assignment',
+            title: 'Assignment 3',
+            body: 'Viva as well, and bring a print',
+            postedAt: DateTime(2026, 9, 29, 20, 20),
+            dueAt: DateTime(2026, 10, 6),
+          ),
+        ],
+      );
+      expect(pack, contains('Posted to the class'));
+      expect(pack, contains('Assignment:'));
+      expect(pack, contains('Assignment 3'));
+      expect(pack, contains('Viva as well'));
+      expect(pack, contains('Athar Mustafa Hussain'));
+      expect(pack, contains('2026-09-29'));
+      expect(
+        pack,
+        contains('due 2026-10-06'),
+        reason: 'a deadline is the point',
+      );
+
+      final prompt = ExamPrepService.buildPrompt(
+        course: 'Advanced Database Systems',
+        exam: const PrepExam(title: 'Quiz'),
+        lectureCount: 1,
+        includeTranscripts: false,
+        postedCount: 1,
+      );
+      expect(prompt, contains('1 thing the class representative announced'));
+    });
+
+    test('a lecture whose headings were stripped gets them back', () {
+      // Gemini and Claude drop markdown when a reply is copied out, so the
+      // notes arrive flat. Sent on to an AI, a wall of text is far harder to
+      // keep straight than marked sections.
+      final flat = PrepLecture(
+        id: 'flat',
+        title: 'Week 3',
+        recordedAt: DateTime(2026, 9, 15),
+        notesMarkdown:
+            'Summary\nReplica sets and sharding.\n\n'
+            'Exam Hints\n- Aggregation will be on the paper.\n\n'
+            'Key Concepts\n- Arbiter — casts the deciding vote.\n',
+      );
+      final pack = ExamPrepService.buildPack(
+        course: 'Advanced Database Systems',
+        exam: const PrepExam(title: 'Quiz'),
+        lectures: [flat],
+        includeTranscripts: false,
+      );
+      expect(pack, contains('## Summary'));
+      expect(pack, contains('## Exam Hints'));
+      expect(pack, contains('## Key Concepts'));
+      expect(pack, contains('Replica sets and sharding.'));
+    });
+
     test('the prompt names the exam, the teacher and the tasks', () {
       final prompt = ExamPrepService.buildPrompt(
         course: 'Linear Algebra',

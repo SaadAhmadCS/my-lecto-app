@@ -49,6 +49,12 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
   /// The announced exam picked, or null for [_customTitle].
   PrepExam? _exam;
   String _customTitle = _commonExams.first;
+
+  /// When the student names the exam themselves: which day it is, and what it
+  /// covers. An AI preparing you for "Quiz" can only guess; one preparing you
+  /// for "Quiz 2 on 6 October, chapters 3 and 4" cannot.
+  DateTime? _customDate;
+  String? _customScope;
   final Set<String> _selected = {};
   bool _includeTranscripts = true;
   bool _isLoading = true;
@@ -171,7 +177,93 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
   List<PrepLecture> get _chosen =>
       _lectures.where((l) => _selected.contains(l.id)).toList();
 
-  PrepExam get _target => _exam ?? PrepExam(title: _customTitle);
+  PrepExam get _target =>
+      _exam ??
+      PrepExam(title: _customTitle, date: _customDate, details: _customScope);
+
+  /// Ask which exam this is, when it is, and what it covers.
+  Future<void> _nameTheExam() async {
+    final title = TextEditingController(text: _exam?.title ?? _customTitle);
+    final scope = TextEditingController(text: _customScope ?? '');
+    var date = _exam?.date ?? _customDate;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setInner) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: const Text('Which exam?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: title,
+                autofocus: true,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: const InputDecoration(
+                  labelText: 'Name',
+                  hintText: 'Quiz 2',
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: scope,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: const InputDecoration(
+                  labelText: 'What it covers (optional)',
+                  hintText: 'Chapters 3 and 4, lab 1 to lab 4',
+                ),
+              ),
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final picked = await showDatePicker(
+                    context: ctx,
+                    initialDate: date ?? DateTime.now(),
+                    firstDate: DateTime.now().subtract(
+                      const Duration(days: 180),
+                    ),
+                    lastDate: DateTime.now().add(const Duration(days: 365)),
+                  );
+                  if (picked != null) setInner(() => date = picked);
+                },
+                icon: const Icon(Icons.event_rounded, size: 18),
+                label: Text(
+                  date == null
+                      ? 'Add the date (optional)'
+                      : '${date!.day}/${date!.month}/${date!.year}',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Use this'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved != true) return;
+    final named = title.text.trim();
+    if (named.isEmpty) return;
+
+    setState(() {
+      _exam = null;
+      _customTitle = named;
+      _customDate = date;
+      final covers = scope.text.trim();
+      _customScope = covers.isEmpty ? null : covers;
+      _selectDefaultLectures();
+    });
+  }
 
   Future<void> _send() async {
     final course = _course;
@@ -183,6 +275,16 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
       final name = course['name'] as String? ?? 'Course';
       final teacher = course['teacher'] as String?;
       final chosen = _chosen;
+      // What the class group said about this course goes in beside the
+      // lectures — it is often the most recent word on what is examinable.
+      final posted = await ExamPrepService.classPosts(course['id'] as String);
+      // Say only what the file actually holds: lectures recorded since the
+      // study guide replaced the transcript have none.
+      final hasTranscripts = ExamPrepService.packHasTranscripts(
+        chosen,
+        includeTranscripts: _includeTranscripts,
+      );
+
       await ExamPrepService.share(
         course: name,
         exam: _target,
@@ -192,14 +294,16 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
           lectures: chosen,
           includeTranscripts: _includeTranscripts,
           teacher: teacher,
+          posted: posted,
         ),
         prompt: ExamPrepService.buildPrompt(
           course: name,
           exam: _target,
           lectureCount: chosen.length,
-          includeTranscripts: _includeTranscripts,
+          includeTranscripts: hasTranscripts,
           teacher: teacher,
           isLab: course['isLab'] == true,
+          postedCount: posted.length,
         ),
       );
     } catch (e) {
@@ -300,8 +404,11 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
                   onCustom: (title) => setState(() {
                     _exam = null;
                     _customTitle = title;
+                    _customDate = null;
+                    _customScope = null;
                     _selectDefaultLectures();
                   }),
+                  onNameIt: _nameTheExam,
                 ),
                 const SizedBox(height: 24),
                 Row(
@@ -383,7 +490,8 @@ class _Hero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 150,
+      // A floor, not a height: the copy inside follows the phone's font size.
+      constraints: const BoxConstraints(minHeight: 150),
       decoration: BoxDecoration(
         color: AppColors.navBar,
         borderRadius: BorderRadius.circular(24),
@@ -515,6 +623,7 @@ class _ExamPicker extends StatelessWidget {
   final DateTime today;
   final ValueChanged<PrepExam> onAnnounced;
   final ValueChanged<String> onCustom;
+  final VoidCallback onNameIt;
 
   const _ExamPicker({
     required this.announced,
@@ -523,6 +632,7 @@ class _ExamPicker extends StatelessWidget {
     required this.today,
     required this.onAnnounced,
     required this.onCustom,
+    required this.onNameIt,
   });
 
   @override
@@ -563,6 +673,24 @@ class _ExamPicker extends StatelessWidget {
                   showCheckmark: false,
                   shape: const StadiumBorder(),
                 ),
+              // The chips above are the shape of an exam, not its name. This
+              // is where "Quiz 2, Monday, chapters 3 and 4" gets said.
+              ActionChip(
+                avatar: const Icon(Icons.edit_rounded, size: 16),
+                label: Text(
+                  selected == null && !_commonExams.contains(customTitle)
+                      ? customTitle
+                      : 'Name it…',
+                ),
+                onPressed: () {
+                  Feel.select();
+                  onNameIt();
+                },
+                backgroundColor: AppColors.surface,
+                shape: const StadiumBorder(
+                  side: BorderSide(color: AppColors.border),
+                ),
+              ),
             ],
           ),
         ),

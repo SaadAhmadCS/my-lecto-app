@@ -1,12 +1,16 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../telemetry/crash_reporting.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_spacing.dart';
 
-/// Catches errors nothing else handled, so they're logged in one place
-/// (the hook for crash reporting later) and never crash the app or show a
-/// grey box to a student.
+/// Catches errors nothing else handled, so they're logged in one place and
+/// never crash the app or show a grey box to a student.
+///
+/// This is also where crash reporting hangs off. [CrashReporting] decides
+/// whether anything actually leaves the phone; this side just reports
+/// everything it sees and lets that one place hold the promise.
 class AppErrorHandler {
   AppErrorHandler._();
 
@@ -42,6 +46,7 @@ class AppErrorHandler {
       'AppErrorHandler${context == null ? '' : ' ($context)'}: $error',
     );
     if (stack != null) debugPrint(stack.toString());
+    CrashReporting.capture(error, stack, context: context);
   }
 }
 

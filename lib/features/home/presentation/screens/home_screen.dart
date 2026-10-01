@@ -94,6 +94,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(height: AppSpacing.base),
                 Appear(index: 3, child: _buildAwaitingPill(context)),
               ],
+              // Shows itself only when there is a class and something in it.
+              const SizedBox(height: AppSpacing.base),
               const SizedBox(height: AppSpacing.xl),
               Appear(index: 4, child: _buildToday(context)),
               const SizedBox(height: AppSpacing.xl),
@@ -343,7 +345,9 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         const SizedBox(height: AppSpacing.md),
         SizedBox(
-          height: 132,
+          // A row that scrolls sideways has to be given a height, so this one
+          // grows with the font setting instead of clipping the cards in it.
+          height: 132 * MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.3),
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             clipBehavior: Clip.none,

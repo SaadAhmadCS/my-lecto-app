@@ -138,7 +138,10 @@ class _TasksScreenState extends State<TasksScreen> {
                   children: [
                     const PageTitle(
                       title: 'Tasks',
-                      subtitle: 'Straight from your lecture notes',
+                      // Was "Straight from your lecture notes", which stopped
+                      // being true once a CR could post an assignment that
+                      // belongs to no lecture at all.
+                      subtitle: 'From your lectures and your class',
                     ),
                     const SizedBox(height: 18),
                     _ProgressHero(
@@ -405,15 +408,22 @@ class _Segmented extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Flexible(
-                        child: Text(
-                          v.label,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w800,
-                            color: v == view
-                                ? AppColors.textOnPrimary
-                                : AppColors.textSecondary,
+                        // Three equal segments and a count badge leave
+                        // "Assignments" very little room on a narrow phone.
+                        // Shrinking the word a little reads better than
+                        // cutting it to "Assign…".
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            v.label,
+                            maxLines: 1,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: v == view
+                                  ? AppColors.textOnPrimary
+                                  : AppColors.textSecondary,
+                            ),
                           ),
                         ),
                       ),

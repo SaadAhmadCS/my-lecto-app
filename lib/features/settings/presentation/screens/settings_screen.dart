@@ -6,9 +6,12 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../../core/constants/user_profile.dart';
-import '../../../../core/dev/sample_data.dart';
 import '../../../../shared/widgets/page_title.dart';
 import '../../../../core/routes/app_router.dart';
+import '../../../study_time/data/study_backlog.dart';
+import '../../../study_time/data/study_plan.dart';
+import '../../../study_time/services/study_reminder_service.dart';
+import '../../../../core/di/service_locator.dart';
 import '../../../timetable/data/timetable_dao.dart';
 import '../../../timetable/services/class_reminder_service.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -19,6 +22,16 @@ import '../../../../core/services/feedback_service.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../../core/constants/transcription_language.dart';
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/ui/motion.dart';
+import '../../../../core/config/app_config.dart';
+import '../../../../core/errors/app_error_handler.dart';
+import '../../../../core/telemetry/crash_reporting.dart';
+import '../../../../core/telemetry/data_consent.dart';
+import '../../../../core/update/update_checker.dart';
+import '../../../class_space/data/class_models.dart';
+import '../../../class_space/data/class_server.dart';
+import '../../../class_space/data/enrolment_store.dart';
+import '../../../../core/update/update_prompt.dart';
 
 /// The app's version, shown in Settings and attached to feedback.
 const String appVersion = '1.0.0';
@@ -72,36 +85,38 @@ class SettingsScreen extends StatelessWidget {
               title: 'Notes',
               children: const [_TranscriptionLanguageTile()],
             ),
+            // The whole class system, behind two rows. Somebody who never
+            // taps either of them has an app about their own lectures and
+            // nothing else, which is how most people will use Lecto.
+            _buildSection(
+              title: 'Your class',
+              children: const [_JoinClassTile(), _BecomeCrTile()],
+            ),
+            _buildSection(
+              title: 'Study time',
+              children: const [_StudyTimeTile()],
+            ),
+            _buildSection(
+              title: 'Privacy & data',
+              children: const [_PrivacyTile()],
+            ),
             _buildSection(
               title: 'Storage',
               children: const [_ClearCacheTile()],
             ),
 
-            // Dummy lectures for testing the UI; never in a release build.
             if (kDebugMode)
               _buildSection(
                 title: 'Developer',
-                children: const [_SampleDataTile()],
+                children: const [_TestCrashTile()],
               ),
 
             _buildSection(
               title: 'About',
               children: const [
                 _SendFeedbackTile(),
-                _SettingsTile(
-                  icon: Icons.lock_rounded,
-                  color: AppColors.inkMint,
-                  title: 'Private by design',
-                  subtitle:
-                      'No account, no internet permission, nothing leaves '
-                      'this phone',
-                ),
-                _SettingsTile(
-                  icon: Icons.info_rounded,
-                  color: AppColors.textSecondary,
-                  title: 'Version',
-                  subtitle: appVersion,
-                ),
+                _PrivateByDesignTile(),
+                _VersionTile(),
               ],
             ),
           ],
@@ -439,6 +454,210 @@ class _TranscriptionLanguageTileState
 /// Merging a long lecture writes a second copy of its audio, so this can grow
 /// to a real size. The copies are rebuilt on the next share, so clearing them
 /// costs nothing but a moment.
+/// The way in to the WhatsApp class groups.
+///
+/// It reports how many flagged messages are waiting, because that is the only
+/// number on this screen that ever asks the student to do something.
+
+/// Joining a class, and what this phone is already in.
+class _JoinClassTile extends StatefulWidget {
+  const _JoinClassTile();
+
+  @override
+  State<_JoinClassTile> createState() => _JoinClassTileState();
+}
+
+class _JoinClassTileState extends State<_JoinClassTile> {
+  List<EnrolledSubject> _mine = EnrolmentStore.cached;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    await EnrolmentStore.read();
+    if (!mounted) return;
+    setState(() => _mine = EnrolmentStore.cached);
+    // Only worth a round trip for somebody who has a class at all.
+    if (_mine.isNotEmpty) {
+      final fresh = await ClassServer.refresh();
+      if (mounted) setState(() => _mine = fresh);
+    }
+  }
+
+  /// What this says has to be true at a glance, because it is the only place
+  /// the class shows up for a student who is not a CR.
+  String get _subtitle {
+    if (_mine.isEmpty) {
+      return 'Your timetable, deadlines and lecture notes, shared';
+    }
+    final waiting = _mine.where((s) => s.isWaiting).length;
+    final inList = _mine.where((s) => s.isApproved).length;
+    if (inList == 0) {
+      return '$waiting ${waiting == 1 ? 'subject' : 'subjects'} waiting for '
+          'your CR';
+    }
+    final where = _mine.map((s) => s.className).toSet();
+    final name = where.length == 1 ? where.first : '${where.length} classes';
+    return waiting == 0
+        ? '$inList ${inList == 1 ? 'subject' : 'subjects'} in $name'
+        : '$inList in $name · $waiting still waiting';
+  }
+
+  @override
+  Widget build(BuildContext context) => _SettingsTile(
+    icon: _mine.isEmpty ? Icons.group_add_rounded : Icons.groups_rounded,
+    color: AppColors.primary,
+    title: _mine.isEmpty ? 'Join your class' : 'Your subjects',
+    subtitle: _subtitle,
+    onTap: () async {
+      Feel.select();
+      await context.push(AppRoutes.classJoin);
+      await _load();
+    },
+  );
+}
+
+/// The door to the CR side. Says what it costs before it is opened.
+class _BecomeCrTile extends StatefulWidget {
+  const _BecomeCrTile();
+
+  @override
+  State<_BecomeCrTile> createState() => _BecomeCrTileState();
+}
+
+class _BecomeCrTileState extends State<_BecomeCrTile> {
+  CrStatus _status = CrStatus.unknown;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    // Only for a phone that has touched the class system at all. The majority
+    // never will, and they should not cause a network call every time they
+    // open Settings.
+    //
+    // This used to ask whether `_status` was already something other than
+    // "none" — which it never was, because the only thing that sets it is the
+    // call the check was preventing. A verified CR saw "Create a class"
+    // forever.
+    if (!await ClassServer.hasIdentity()) return;
+    final status = await ClassServer.crStatus();
+    if (mounted) setState(() => _status = status);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (title, subtitle, icon, tint) = switch (_status.state) {
+      CrState.waiting => (
+        'Waiting for approval',
+        'We are checking that you are the CR',
+        Icons.hourglass_top_rounded,
+        AppColors.inkSky,
+      ),
+      CrState.verified when _status.hasClass => (
+        'Manage your class',
+        'Subjects, the timetable, who is waiting to join',
+        Icons.settings_rounded,
+        AppColors.inkMint,
+      ),
+      CrState.verified => (
+        'Create your class',
+        'You are verified — set it up',
+        Icons.verified_rounded,
+        AppColors.inkMint,
+      ),
+      CrState.refused => (
+        'Ask again',
+        'Your last request was not approved',
+        Icons.replay_rounded,
+        AppColors.inkCoral,
+      ),
+      CrState.none => (
+        'Create a class',
+        'For CRs only · verify you are one',
+        Icons.add_moderator_rounded,
+        AppColors.textMuted,
+      ),
+    };
+
+    return _SettingsTile(
+      icon: icon,
+      color: tint,
+      title: title,
+      subtitle: subtitle,
+      onTap: () async {
+        Feel.select();
+        // A CR who already has a class wants the class, not the form they
+        // filled in weeks ago.
+        await context.push(
+          _status.state == CrState.verified && _status.hasClass
+              ? AppRoutes.classManage
+              : AppRoutes.classCr,
+        );
+        await _load();
+      },
+    );
+  }
+}
+
+/// The way in to the study plan, showing what today asks of you.
+class _StudyTimeTile extends StatefulWidget {
+  const _StudyTimeTile();
+
+  @override
+  State<_StudyTimeTile> createState() => _StudyTimeTileState();
+}
+
+class _StudyTimeTileState extends State<_StudyTimeTile> {
+  StudyPlan _plan = StudyPlanStore.cached ?? const StudyPlan();
+  StudyBacklog _backlog = const StudyBacklog.empty();
+  bool _classDay = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final plan = await StudyPlanStore.read();
+    final backlog = await StudyBacklog.read();
+    final days = await sl<StudyReminderService>().classDays();
+    if (!mounted) return;
+    setState(() {
+      _plan = plan;
+      _backlog = backlog;
+      _classDay = days.contains(DateTime.now().weekday);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final minutes = _plan.minutesFor(hasClasses: _classDay);
+    return _SettingsTile(
+      icon: Icons.self_improvement_rounded,
+      color: AppColors.inkLavender,
+      title: 'Daily study time',
+      subtitle: !_plan.enabled
+          ? 'Off — set the hours you mean to put in'
+          : _backlog.isEmpty
+          ? '${StudyPlan.say(minutes)} today · nothing waiting'
+          : '${StudyPlan.say(minutes)} today · ${_backlog.total} '
+                'lecture${_backlog.total == 1 ? '' : 's'} waiting',
+      onTap: () async {
+        await context.push(AppRoutes.studyTime);
+        if (mounted) _load();
+      },
+    );
+  }
+}
+
 class _ClearCacheTile extends StatefulWidget {
   const _ClearCacheTile();
 
@@ -595,63 +814,6 @@ class _TimetableCardState extends State<_TimetableCard> {
   }
 }
 
-/// Loads or removes the dummy lectures in [SampleData].
-class _SampleDataTile extends StatefulWidget {
-  const _SampleDataTile();
-
-  @override
-  State<_SampleDataTile> createState() => _SampleDataTileState();
-}
-
-class _SampleDataTileState extends State<_SampleDataTile> {
-  bool _loaded = false;
-  bool _isWorking = false;
-
-  @override
-  void initState() {
-    super.initState();
-    SampleData.isLoaded().then((loaded) {
-      if (mounted) setState(() => _loaded = loaded);
-    });
-  }
-
-  Future<void> _toggle() async {
-    if (_isWorking) return;
-    setState(() => _isWorking = true);
-
-    final loading = !_loaded;
-    final reminders = context.read<ClassReminderService>();
-    await (loading ? SampleData.seed() : SampleData.clear());
-    // The sample timetable comes and goes with it.
-    await reminders.reschedule();
-    if (!mounted) return;
-
-    setState(() {
-      _loaded = loading;
-      _isWorking = false;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(loading ? 'Sample data loaded.' : 'Sample data removed.'),
-        duration: const Duration(seconds: 2),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return _SettingsTile(
-      icon: _loaded ? Icons.delete_sweep_rounded : Icons.science_rounded,
-      color: AppColors.inkSky,
-      title: _loaded ? 'Remove sample data' : 'Load sample data',
-      subtitle: _loaded
-          ? 'Deletes the dummy lectures · your own are kept'
-          : 'BCS-6A: 6 courses, the weekly timetable and 8 lectures',
-      onTap: _isWorking ? null : _toggle,
-    );
-  }
-}
-
 /// Opens the share sheet with a feedback note already written.
 ///
 /// There is no server to post to, so feedback travels by whatever messaging
@@ -685,6 +847,177 @@ class _SendFeedbackTile extends StatelessWidget {
       title: 'Send feedback',
       subtitle: 'Tell me what broke or what is missing',
       onTap: () => _send(context),
+    );
+  }
+}
+
+/// Entry to the privacy screen, showing the current answer rather than a
+/// generic label — so the state is visible without opening it.
+class _PrivacyTile extends StatefulWidget {
+  const _PrivacyTile();
+
+  @override
+  State<_PrivacyTile> createState() => _PrivacyTileState();
+}
+
+class _PrivacyTileState extends State<_PrivacyTile> {
+  DataConsent _consent = DataConsentStore.cached;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final consent = await DataConsentStore.read();
+    if (mounted) setState(() => _consent = consent);
+  }
+
+  String get _subtitle {
+    if (!AppConfig.canSend) {
+      return 'This build cannot send anything — nothing to decide';
+    }
+    if (!_consent.usage) return 'Off — nothing leaves this phone';
+    return _consent.courseDetails
+        ? 'Counts and course names · your lectures never leave'
+        : 'Counts only · your lectures never leave';
+  }
+
+  @override
+  Widget build(BuildContext context) => _SettingsTile(
+    icon: Icons.shield_rounded,
+    color: AppColors.inkMint,
+    title: 'Privacy & data',
+    subtitle: _subtitle,
+    onTap: () async {
+      await context.push(AppRoutes.privacy);
+      await _load();
+    },
+  );
+}
+
+/// The old "Private by design" claim, told accurately for whichever build
+/// this is. A public build that still claimed "no internet permission" would
+/// be the one lie that discredits everything else on the screen.
+class _PrivateByDesignTile extends StatelessWidget {
+  const _PrivateByDesignTile();
+
+  @override
+  Widget build(BuildContext context) => _SettingsTile(
+    icon: Icons.lock_rounded,
+    color: AppColors.inkMint,
+    title: 'Private by design',
+    subtitle: AppConfig.canSend
+        ? 'No password, no email. Your lectures and notes never leave this phone'
+        : 'No account, no internet permission, nothing leaves this phone',
+  );
+}
+
+/// Throws on purpose, to check crash reporting actually reaches Sentry.
+///
+/// Debug builds only. Verifying this any other way means waiting for a real
+/// crash on somebody else's phone and hoping it arrives — which is exactly
+/// the thing that cannot be left to hope.
+class _TestCrashTile extends StatelessWidget {
+  const _TestCrashTile();
+
+  @override
+  Widget build(BuildContext context) => _SettingsTile(
+    icon: Icons.bolt_rounded,
+    color: AppColors.error,
+    title: 'Throw a test error',
+    subtitle: CrashReporting.isOn
+        ? 'Goes to Sentry · debug builds only'
+        : 'Crash reporting is off — this will only be logged',
+    onTap: () {
+      // Sentry drops a repeat of an identical exception, so without
+      // something unique in here the second tap looks like a broken pipeline
+      // when it is actually deduplication working correctly.
+      AppErrorHandler.report(
+        Exception('Lecto test error ${DateTime.now().millisecondsSinceEpoch}'),
+        StackTrace.current,
+        context: 'manual test',
+      );
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            CrashReporting.isOn
+                ? 'Sent to Sentry. Check the dashboard.'
+                : 'Logged locally; crash reporting is off.',
+          ),
+        ),
+      );
+    },
+  );
+}
+
+/// The version, and whether a newer one is waiting.
+///
+/// A sideloaded app has no store to nag on its behalf, so the one place
+/// somebody might look has to actually answer the question rather than just
+/// state a number.
+class _VersionTile extends StatefulWidget {
+  const _VersionTile();
+
+  @override
+  State<_VersionTile> createState() => _VersionTileState();
+}
+
+class _VersionTileState extends State<_VersionTile> {
+  AppUpdate? _update;
+  bool _checking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _look(force: false);
+  }
+
+  Future<void> _look({required bool force}) async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    final update = await UpdateChecker().check(force: force);
+    if (!mounted) return;
+    setState(() {
+      _update = update;
+      _checking = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final update = _update;
+
+    return _SettingsTile(
+      icon: update == null ? Icons.info_rounded : Icons.system_update_rounded,
+      color: update == null ? AppColors.textSecondary : AppColors.primary,
+      title: update == null ? 'Version' : 'Lecto ${update.versionName} is out',
+      subtitle: _checking
+          ? 'Checking…'
+          : update == null
+          ? '$appVersion · up to date'
+          : 'You have $appVersion · tap to get it'
+                '${update.size.isEmpty ? '' : ' · ${update.size}'}',
+      onTap: () async {
+        Feel.select();
+        if (update != null) {
+          await UpdatePrompt.open(update);
+          return;
+        }
+        final messenger = ScaffoldMessenger.of(context);
+        await _look(force: true);
+        if (!mounted) return;
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              _update == null
+                  ? 'You are on the newest version.'
+                  : 'Lecto ${_update!.versionName} is available.',
+            ),
+          ),
+        );
+      },
     );
   }
 }

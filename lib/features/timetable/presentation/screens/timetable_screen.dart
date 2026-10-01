@@ -250,7 +250,9 @@ class _HeroCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 128,
+      // A minimum, not a height: the type inside follows the phone's font
+      // size, and a fixed box would clip it at the larger settings.
+      constraints: const BoxConstraints(minHeight: 128),
       decoration: BoxDecoration(
         color: AppColors.tintYellow,
         borderRadius: BorderRadius.circular(21),
@@ -713,33 +715,62 @@ class _ClassCard extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  slot.subjectName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w800,
-                                    color: AppColors.textPrimary,
+                          // The badges are small but fixed, and on a narrow
+                          // phone they would squeeze the subject down to
+                          // "Int…". Below the width where the name still
+                          // reads, they drop to a line of their own.
+                          LayoutBuilder(
+                            builder: (context, box) {
+                              final title = Text(
+                                slot.subjectName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w800,
+                                  color: AppColors.textPrimary,
+                                ),
+                              );
+                              final badges = <Widget>[
+                                if (slot.isLab)
+                                  _Chip(label: 'LAB', color: color),
+                                if (isNow)
+                                  const _Chip(
+                                    label: 'NOW',
+                                    color: AppColors.primary,
+                                    filled: true,
                                   ),
-                                ),
-                              ),
-                              if (slot.isLab) ...[
-                                const SizedBox(width: 6),
-                                _Chip(label: 'LAB', color: color),
-                              ],
-                              if (isNow) ...[
-                                const SizedBox(width: 6),
-                                const _Chip(
-                                  label: 'NOW',
-                                  color: AppColors.primary,
-                                  filled: true,
-                                ),
-                              ],
-                            ],
+                              ];
+
+                              if (badges.isEmpty) return title;
+
+                              final roomForName =
+                                  box.maxWidth - badges.length * 74;
+                              if (roomForName >= 96) {
+                                return Row(
+                                  children: [
+                                    Flexible(child: title),
+                                    for (final badge in badges) ...[
+                                      const SizedBox(width: 6),
+                                      badge,
+                                    ],
+                                  ],
+                                );
+                              }
+
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  title,
+                                  const SizedBox(height: 4),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    children: badges,
+                                  ),
+                                ],
+                              );
+                            },
                           ),
                           const SizedBox(height: 4),
                           Row(

@@ -557,6 +557,37 @@ class NotesParser {
   /// Accepts markdown headings anywhere, and bare lines only when they are
   /// short and name a section we know — otherwise ordinary prose would be
   /// mistaken for a heading.
+  /// The same notes, with Lecto's section headings written as markdown.
+  ///
+  /// Chat apps strip formatting on the way out, so a reply pasted back in
+  /// often arrives as "Summary" on a line of its own rather than "## Summary".
+  /// That is fine for reading — the parser copes — but when the notes are sent
+  /// back out to an AI, in an exam-prep pack, a wall of unmarked text is much
+  /// harder for it to keep straight. This puts the markers back without
+  /// touching a word of the content.
+  static String withMarkdownHeadings(String markdown) {
+    if (markdown.trim().isEmpty) return markdown;
+
+    final out = <String>[];
+    for (final line in markdown.split('\n')) {
+      final trimmed = line.trim();
+      if (trimmed.startsWith('#')) {
+        out.add(line);
+        continue;
+      }
+      final heading = _headingOf(line);
+      if (heading != null &&
+          _sectionFor(_normalize(heading)) != _Section.none) {
+        out.add(
+          '## ${heading.replaceAll(RegExp(r'^[*_`~\s]+|[*_`~\s:]+$'), '')}',
+        );
+      } else {
+        out.add(line);
+      }
+    }
+    return out.join('\n');
+  }
+
   static String? _headingOf(String line) {
     final markdown = _markdownHeading.firstMatch(line);
     if (markdown != null) {

@@ -8,7 +8,14 @@ import 'package:google_fonts/google_fonts.dart';
 class AppTypography {
   AppTypography._();
 
-  static TextTheme get textTheme => TextTheme(
+  /// Built once, not on every theme lookup.
+  ///
+  /// It was a getter, so every widget that asked for the theme rebuilt all
+  /// nineteen styles — six times during a single launch, and the first of
+  /// those cost 87ms because it is also what initialises the font.
+  static final TextTheme textTheme = _build();
+
+  static TextTheme _build() => TextTheme(
     // Display
     displayLarge: GoogleFonts.plusJakartaSans(
       fontSize: 32,

@@ -62,7 +62,9 @@ class DeadlineTile extends StatelessWidget {
                 // Tear-off calendar page.
                 Container(
                   width: 58,
-                  height: 64,
+                  // The day and date inside grow with the font setting, so
+                  // this gives them a floor rather than a ceiling.
+                  constraints: const BoxConstraints(minHeight: 64),
                   decoration: BoxDecoration(
                     color: tint,
                     borderRadius: BorderRadius.circular(14),

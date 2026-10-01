@@ -15,7 +15,8 @@ import '../../core/ui/motion.dart';
 /// opening out of the face to reveal Home, which has been loading underneath
 /// the whole time.
 ///
-/// About a second and a half, once per launch. Removes itself when done.
+/// About a second and three quarters, on every launch. Removes itself when
+/// done, and a tap cuts it short for anyone in a hurry.
 class LaunchIntro extends StatefulWidget {
   const LaunchIntro({super.key});
 

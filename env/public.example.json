@@ -1,0 +1,9 @@
+{
+  "LECTO_ENV": "public",
+  "SUPABASE_URL": "https://rzytnobxjfrrpudjwqgw.supabase.co",
+  "SUPABASE_ANON_KEY": "paste the anon public key, never the service role key",
+  "POSTHOG_KEY": "phc_...",
+  "POSTHOG_HOST": "https://eu.i.posthog.com",
+  "SENTRY_DSN": "https://...ingest.de.sentry.io/...",
+  "UPDATE_MANIFEST_URL": "https://github.com/YOUR-USER/YOUR-REPO/releases/latest/download/version.json"
+}

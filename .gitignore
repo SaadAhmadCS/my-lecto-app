@@ -54,3 +54,22 @@ app.*.map.json
 /android/key.properties
 /android/app/*.jks
 /android/app/*.keystore
+
+# Real keys for the public build. env/public.example.json is the template.
+env/public.json
+env/capture.json
+env/updtest.json
+
+# Gradle's own build output. The Flutter rule above is `/build/` at the repo
+# root, which does not reach these.
+/android/build/
+/android/app/build/
+/android/.gradle/
+
+# A filled-in copy of the push config, which carries the shared secret.
+# supabase/push_config.sql is the template and stays in the repo.
+supabase/push_config.local.sql
+
+# Supabase CLI scratch state: which project this machine is linked to, and
+# which server versions it last saw. Local, not project configuration.
+supabase/.temp/

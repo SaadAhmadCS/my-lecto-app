@@ -174,7 +174,10 @@ class _NextQuizHero extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: SizedBox(
-          height: 176,
+          // The column inside holds a Spacer, so this box has to stay a fixed
+          // height — but one that grows with the phone's font size, rather
+          // than clipping the copy at the larger settings.
+          height: 176 * MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.3),
           child: Stack(
             children: [
               Positioned(

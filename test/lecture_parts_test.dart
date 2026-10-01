@@ -4,7 +4,10 @@ import 'package:my_lecto/core/services/ai_share_service.dart';
 /// A long lecture goes over in parts: an AI app given two hours skims it and
 /// invents the rest.
 void main() {
-  List<({String path, Duration length})> chunks(int count, {int minutes = 15}) => [
+  List<({String path, Duration length})> chunks(
+    int count, {
+    int minutes = 15,
+  }) => [
     for (var i = 0; i < count; i++)
       (path: 'chunk_$i.m4a', length: Duration(minutes: minutes)),
   ];
@@ -59,11 +62,10 @@ void main() {
 
     test('numbers the parts', () {
       final parts = AiShareService.planParts(chunks(9));
-      expect([for (final p in parts) p.label], [
-        'Part 1 of 3',
-        'Part 2 of 3',
-        'Part 3 of 3',
-      ]);
+      expect(
+        [for (final p in parts) p.label],
+        ['Part 1 of 3', 'Part 2 of 3', 'Part 3 of 3'],
+      );
       expect(parts[1].range, '45:00–1:30:00');
     });
 

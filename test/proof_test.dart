@@ -14,10 +14,10 @@ void main() {
           const Duration(hours: 1, minutes: 2, seconds: 15),
         ),
       );
-      expect(
-        NotesParser.splitTime('Bring a calculator (42:10)'),
-        ('Bring a calculator', const Duration(minutes: 42, seconds: 10)),
-      );
+      expect(NotesParser.splitTime('Bring a calculator (42:10)'), (
+        'Bring a calculator',
+        const Duration(minutes: 42, seconds: 10),
+      ));
       expect(
         NotesParser.splitTime('Resume the cluster [at 0:05:03]').$2,
         const Duration(minutes: 5, seconds: 3),

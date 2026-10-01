@@ -37,6 +37,31 @@ class PrepLecture {
   int get examHintCount => notes?.examHints.length ?? 0;
 }
 
+/// One message from the course's class group that made the cut.
+/// Something a class representative posted about this course.
+///
+/// This used to be scraped out of the course's WhatsApp group. A CR typing it
+/// into the app instead is the same information from the same person, except
+/// that it is attributed, dated, and says what kind of thing it is — so it can
+/// be put in the pack as "quiz" rather than as a line of chat.
+class PostedNote {
+  const PostedNote({
+    required this.author,
+    required this.kind,
+    required this.title,
+    required this.body,
+    required this.postedAt,
+    this.dueAt,
+  });
+
+  final String author;
+  final String kind;
+  final String title;
+  final String body;
+  final DateTime postedAt;
+  final DateTime? dueAt;
+}
+
 /// A quiz or exam to prepare for: one a lecture announced, or one the student
 /// named ("Midterm").
 class PrepExam {
@@ -137,6 +162,20 @@ class ExamPrepService {
     return best;
   }
 
+  /// Whether the pack will actually carry transcripts.
+  ///
+  /// The prompt tells the AI what is in the file, and it must not claim a word
+  /// more than is there: promise "the teacher's own words" over a file that
+  /// has none and a model will happily invent some. Lectures recorded since
+  /// the study guide replaced the transcript have none at all, so asking for
+  /// them is not the same as having them.
+  static bool packHasTranscripts(
+    Iterable<PrepLecture> lectures, {
+    required bool includeTranscripts,
+  }) =>
+      includeTranscripts &&
+      lectures.any((l) => (l.fullTranscript ?? '').trim().isNotEmpty);
+
   /// Rough size of the pack, in words.
   static int wordCount(
     Iterable<PrepLecture> lectures, {
@@ -150,6 +189,50 @@ class ExamPrepService {
     return words;
   }
 
+  /// What the class representatives posted about this course, oldest first.
+  ///
+  /// Half of what decides a mark is announced rather than said in the room —
+  /// the viva that was added, the chapter that was dropped — so a pack without
+  /// it is missing the teacher's most recent word.
+  ///
+  /// Matched on the course name, because a post is addressed to a course
+  /// ("Advanced Database Systems") and not to a row in this phone's database.
+  static Future<List<PostedNote>> classPosts(String subjectId) async {
+    final db = await RecordingDatabase.database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT a.author_name, a.kind, a.title, a.body, a.created_at, a.due_at
+      FROM class_announcements a
+      JOIN subjects s ON lower(trim(s.name)) = lower(trim(a.subject))
+      WHERE s.id = ? AND a.flagged = 0
+      ORDER BY a.created_at ASC
+      ''',
+      [subjectId],
+    );
+    return [
+      for (final row in rows)
+        PostedNote(
+          author: (row['author_name'] as String? ?? '').trim(),
+          kind: (row['kind'] as String? ?? 'notice').trim(),
+          title: (row['title'] as String? ?? '').trim(),
+          body: (row['body'] as String? ?? '').trim(),
+          postedAt:
+              DateTime.tryParse(row['created_at'] as String? ?? '') ??
+              DateTime.now(),
+          dueAt: DateTime.tryParse(row['due_at'] as String? ?? ''),
+        ),
+    ];
+  }
+
+  /// The word for a post's kind, as a person would write it.
+  static String _postLabel(String kind) => switch (kind) {
+    'assignment' => 'Assignment',
+    'quiz' => 'Quiz',
+    'slides' => 'Slides',
+    'cancelled' => 'Class cancelled',
+    _ => 'Announcement',
+  };
+
   /// The pack itself: hints and announcements first, then every lecture.
   static String buildPack({
     required String course,
@@ -157,6 +240,7 @@ class ExamPrepService {
     required List<PrepLecture> lectures,
     required bool includeTranscripts,
     String? teacher,
+    List<PostedNote> posted = const [],
   }) {
     final sorted = [...lectures]
       ..sort((a, b) => a.recordedAt.compareTo(b.recordedAt));
@@ -198,6 +282,28 @@ class ExamPrepService {
     );
     gathered('Instructions and announcements', (n) => n.important);
 
+    if (posted.isNotEmpty) {
+      out
+        ..writeln('## Posted to the class')
+        ..writeln()
+        ..writeln(
+          'Announced by a class representative rather than said in a '
+          'lecture. Each line gives what kind of thing it is, when it is due '
+          'if it is due, and who posted it.',
+        )
+        ..writeln();
+      for (final note in posted) {
+        final due = note.dueAt == null ? '' : ', due ${_date(note.dueAt!)}';
+        final detail = note.body.isEmpty ? '' : ' — ${note.body}';
+        final who = note.author.isEmpty ? 'a CR' : note.author;
+        out.writeln(
+          '- **${_postLabel(note.kind)}:** ${note.title}$detail$due '
+          '(posted by $who, ${_date(note.postedAt)})',
+        );
+      }
+      out.writeln();
+    }
+
     for (var i = 0; i < sorted.length; i++) {
       final l = sorted[i];
       out
@@ -207,7 +313,11 @@ class ExamPrepService {
         ..writeln();
       if (l.notes != null) {
         out
-          ..writeln(_notesWithoutTranscript(l).trim())
+          // The headings go back on: the AI reading this needs to see where
+          // the summary ends and the study guide begins.
+          ..writeln(
+            NotesParser.withMarkdownHeadings(_notesWithoutTranscript(l)).trim(),
+          )
           ..writeln();
       } else {
         out
@@ -234,12 +344,13 @@ class ExamPrepService {
     required bool includeTranscripts,
     String? teacher,
     bool isLab = false,
+    int postedCount = 0,
   }) {
     final who = teacher ?? 'the teacher';
     return '''
 I'm a student preparing for ${_examLine(exam)} in $course${isLab ? ' (a lab course)' : ''}${teacher == null ? '' : ', taught by $teacher'}.
 
-The attached file is my notes from $lectureCount lecture${lectureCount == 1 ? '' : 's'} of this course${includeTranscripts ? ', with transcripts of what $who actually said' : ''}. It starts with everything $who said about exams, every quiz and exam announced, and every instruction given — gathered from all the lectures — and then has each lecture in order.
+The attached file is my notes from $lectureCount lecture${lectureCount == 1 ? '' : 's'} of this course${includeTranscripts ? ', with transcripts of what $who actually said' : ''}. It starts with everything $who said about exams, every quiz and exam announced, and every instruction given — gathered from all the lectures${postedCount == 0 ? '' : ', then $postedCount thing${postedCount == 1 ? '' : 's'} the class representative announced'} — and then has each lecture in order.
 
 Prepare me for this exam the way THIS teacher examines. Their hints and warnings matter more than what a typical course would cover, so weigh them above your general knowledge. Work only from the file; if you add something from outside it, say so.
 

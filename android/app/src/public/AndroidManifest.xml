@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      Only the public build can reach the network, and only ever to send the
+      counts described on the consent screen. The dev build has no INTERNET
+      permission at all, which is why this file exists instead of a line in
+      the main manifest.
+
+      REQUEST_INSTALL_PACKAGES is deliberately absent. The updater hands the
+      download to the browser, which installs it under its own permission, so
+      this app never needed it — and asking for it next to anything that can
+      read notifications is the exact shape Play Protect blocks outright as a
+      malware dropper.
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+</manifest>
