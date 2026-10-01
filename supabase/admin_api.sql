@@ -471,16 +471,16 @@ begin
                'day',      to_char(d.day, 'YYYY-MM-DD'),
                'active',   (select count(distinct e.install_id)
                             from public.events e
-                            where e.ts >= d.day and e.ts < d.day + 1),
+                            where e.ts >= d.day and e.ts < d.day + interval '1 day'),
                'lectures', (select count(*) from public.lecture_posts lp
                             where lp.created_at >= d.day
-                              and lp.created_at < d.day + 1),
+                              and lp.created_at < d.day + interval '1 day'),
                'posts',    (select count(*) from public.class_posts cp
                             where cp.created_at >= d.day
-                              and cp.created_at < d.day + 1),
+                              and cp.created_at < d.day + interval '1 day'),
                'joined',   (select count(*) from public.enrollments en
                             where en.requested_at >= d.day
-                              and en.requested_at < d.day + 1)
+                              and en.requested_at < d.day + interval '1 day')
              ) order by d.day
            )
     from generate_series(
