@@ -7,7 +7,9 @@ import '../../../shared/widgets/page_title.dart';
 import '../data/class_admin_repo.dart';
 import '../data/class_server.dart';
 import 'announce_screen.dart';
+import '../../../shared/widgets/primary_pill_button.dart';
 import 'class_field.dart';
+import 'import_week_screen.dart';
 import 'subject_people_screen.dart';
 import 'subject_timetable_screen.dart';
 
@@ -45,6 +47,19 @@ class _ManageClassScreenState extends State<ManageClassScreen> {
       _class = loaded;
       _loading = false;
     });
+  }
+
+  /// Build the whole week from a photo of the timetable.
+  Future<void> _importWeek(String classId, String className) async {
+    Feel.select();
+    final done = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) =>
+            ImportWeekScreen(classId: classId, className: className),
+        settings: const RouteSettings(name: '/class/import'),
+      ),
+    );
+    if (done == true) await _load();
   }
 
   Future<void> _addSubject() async {
@@ -162,9 +177,29 @@ class _ManageClassScreenState extends State<ManageClassScreen> {
                     const SizedBox(height: 24),
 
                     if (cls.subjects.isEmpty)
-                      const _NoSubjects()
+                      _NoSubjects(onImport: () => _importWeek(cls.id, cls.name))
                     else ...[
-                      const _Heading('Subjects'),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const _Heading('Subjects'),
+                          GestureDetector(
+                            onTap: () => _importWeek(cls.id, cls.name),
+                            child: Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: Text(
+                                'IMPORT A TIMETABLE',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 0.8,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                       for (final s in cls.subjects)
                         _SubjectCard(
                           subject: s,
@@ -627,7 +662,9 @@ class _Action extends StatelessWidget {
 
 /// No subjects yet — the first thing a new class needs.
 class _NoSubjects extends StatelessWidget {
-  const _NoSubjects();
+  const _NoSubjects({required this.onImport});
+
+  final VoidCallback onImport;
 
   @override
   Widget build(BuildContext context) => Container(
@@ -647,15 +684,30 @@ class _NoSubjects extends StatelessWidget {
         ),
         const SizedBox(height: 7),
         Text(
-          'Every course your section takes. Put in when and where each one '
-          'meets, and that becomes the timetable for everyone who joins — '
-          'they never type one.',
+          'Every course your section takes, with when and where each one '
+          'meets. That becomes the timetable for everyone who joins — they '
+          'never type one.',
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 12.5,
             height: 1.55,
             color: AppColors.textSecondary,
           ),
+        ),
+        const SizedBox(height: 18),
+        // Offered first, and deliberately: a CR has the timetable as a photo,
+        // and typing six courses and thirteen classes into a form is the kind
+        // of job that gets started and not finished.
+        PrimaryPillButton(
+          label: 'Import from a photo',
+          icon: Icons.photo_library_rounded,
+          onPressed: onImport,
+        ),
+        const SizedBox(height: 10),
+        Text(
+          'Same as importing your own timetable — your AI reads the picture.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
         ),
       ],
     ),

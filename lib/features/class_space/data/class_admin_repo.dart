@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import '../../subjects/data/lab_subjects.dart';
+import '../../timetable/services/timetable_import.dart';
 import 'class_models.dart';
 import 'class_server.dart';
 
@@ -229,6 +231,108 @@ class ClassAdminRepo {
       throw const ClassError('Could not remove that subject.');
     }
   }
+
+  /// Create a whole week at once, from a timetable the CR's AI read.
+  ///
+  /// The app already asks a student's own AI to turn a photo of the timetable
+  /// into lines it can read; this points the same thing at the class. A CR
+  /// has the timetable as a picture on their phone, and typing six courses
+  /// and thirteen classes into a form is the kind of job that gets started
+  /// and not finished.
+  ///
+  /// A course and its lab become two subjects, as they do everywhere else in
+  /// the app: a lab has its own marks, so it gets its own folder.
+  ///
+  /// Existing subjects are reused by name rather than duplicated, and their
+  /// times are replaced, so running this again after the timetable changes
+  /// does the right thing instead of doubling everything.
+  Future<({int subjects, int classes})> importWeek({
+    required String classId,
+    required List<ImportedClass> week,
+  }) async {
+    final client = ClassServer.client;
+    if (client == null) throw const ClassError('No signal.');
+
+    // Group by what each class is for: the theory course, or its lab.
+    final byName = <String, List<ImportedClass>>{};
+    final isLab = <String, bool>{};
+    for (final c in week) {
+      final name = c.isLab ? LabSubjects.labName(c.subject) : c.subject;
+      byName.putIfAbsent(name, () => []).add(c);
+      isLab[name] = c.isLab;
+    }
+
+    try {
+      final existing = await client
+          .from('class_subjects')
+          .select('id, name')
+          .eq('class_id', classId);
+      final byExistingName = {
+        for (final row in (existing as List))
+          ((row as Map)['name'] as String).trim().toLowerCase():
+              row['id'] as String,
+      };
+
+      var made = 0;
+      var slots = 0;
+
+      for (final entry in byName.entries) {
+        final name = entry.key.trim();
+        var subjectId = byExistingName[name.toLowerCase()];
+
+        if (subjectId == null) {
+          final row = await client
+              .from('class_subjects')
+              .insert({
+                'class_id': classId,
+                'name': name,
+                'color': _colourFor(made),
+                'is_lab': isLab[entry.key] ?? false,
+              })
+              .select('id')
+              .single();
+          subjectId = row['id'] as String;
+          made++;
+        }
+
+        await setSlots(
+          subjectId: subjectId,
+          slots: [
+            for (final c in entry.value)
+              ClassSlot(
+                weekday: c.weekday,
+                startMinute: c.startMinute,
+                endMinute: c.endMinute,
+                room: c.room,
+              ),
+          ],
+        );
+        slots += entry.value.length;
+      }
+
+      return (subjects: made, classes: slots);
+    } on ClassError {
+      rethrow;
+    } catch (e) {
+      debugPrint('ClassAdmin: could not import the timetable ($e)');
+      throw const ClassError('Could not save the timetable. Try again.');
+    }
+  }
+
+  /// The app's own subject palette, so an imported course looks like one the
+  /// CR picked rather than an import.
+  static const _palette = [
+    '#5244e3',
+    '#2e78e6',
+    '#128b62',
+    '#dc2626',
+    '#7c3aed',
+    '#0e7490',
+    '#b45309',
+    '#be185d',
+  ];
+
+  static String _colourFor(int index) => _palette[index % _palette.length];
 
   // -------------------------------------------------------------------------
   // The timetable
