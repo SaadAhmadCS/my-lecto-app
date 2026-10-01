@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
 import '../../../../shared/widgets/empty_state.dart';
+import '../widgets/item_detail_sheet.dart';
 import '../../../../shared/widgets/page_title.dart';
 import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
@@ -52,13 +52,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
     _isLoading = false;
   }
 
+  /// What the deadline is, rather than the lecture that mentioned it.
   void _open(UpcomingItem item) {
-    context
-        .push(
-          '/recording/${item.recordingId}'
-          '?title=${Uri.encodeComponent(item.recordingTitle)}',
-        )
-        .then((_) => _load());
+    ItemDetailSheet.showUpcoming(context, item: item).then((_) => _load());
   }
 
   /// Items by week: this week, next week, later, and those with no date.

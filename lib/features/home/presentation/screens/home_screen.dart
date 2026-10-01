@@ -11,6 +11,7 @@ import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../recording/presentation/bloc/recording_bloc.dart';
 import '../../../recording/presentation/widgets/record_subject_sheet.dart';
+import '../widgets/item_detail_sheet.dart';
 import '../../../subjects/data/subject_dao.dart';
 import '../../data/home_digest.dart';
 import '../widgets/home_action_card.dart';
@@ -314,12 +315,14 @@ class _HomeScreenState extends State<HomeScreen> {
                   padding: const EdgeInsets.only(bottom: AppSpacing.sm),
                   child: HomeTaskRow(
                     task: task,
-                    onTap: () => context
-                        .push(
-                          '/recording/${task.recordingId}'
-                          '?title=${Uri.encodeComponent(task.recordingTitle)}',
-                        )
-                        .then((_) => _load()),
+                    onTap: () => ItemDetailSheet.showTask(
+                      context,
+                      task: task,
+                      onToggle: () async {
+                        await _builder.toggleTask(task);
+                        await _load();
+                      },
+                    ).then((_) => _load()),
                     onToggle: () async {
                       await _builder.toggleTask(task);
                       await _load();
@@ -355,10 +358,10 @@ class _HomeScreenState extends State<HomeScreen> {
             separatorBuilder: (_, __) => const SizedBox(width: AppSpacing.md),
             itemBuilder: (context, index) => UpcomingCard(
               item: items[index],
-              onTap: () => context.push(
-                '/recording/${items[index].recordingId}'
-                '?title=${Uri.encodeComponent(items[index].recordingTitle)}',
-              ),
+              onTap: () => ItemDetailSheet.showUpcoming(
+                context,
+                item: items[index],
+              ).then((_) => _load()),
             ),
           ),
         ),

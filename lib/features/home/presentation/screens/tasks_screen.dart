@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
@@ -14,6 +13,7 @@ import '../../../recording/data/local/recording_feed.dart';
 import '../../../subjects/data/subject_dao.dart';
 import '../../data/home_digest.dart';
 import '../widgets/home_task_row.dart';
+import '../widgets/item_detail_sheet.dart';
 
 /// Every task your lectures handed out.
 ///
@@ -88,13 +88,17 @@ class _TasksScreenState extends State<TasksScreen> {
     await _load();
   }
 
-  void _openLecture(HomeTask task) {
-    context
-        .push(
-          '/recording/${task.recordingId}'
-          '?title=${Uri.encodeComponent(task.recordingTitle)}',
-        )
-        .then((_) => _load());
+  /// Show what the task actually is.
+  ///
+  /// It used to open the lecture the task was found in, which answers a
+  /// question nobody asked: a truncated title is tapped precisely because the
+  /// rest of it is wanted.
+  void _openDetail(HomeTask task) {
+    ItemDetailSheet.showTask(
+      context,
+      task: task,
+      onToggle: () => _toggle(task),
+    ).then((_) => _load());
   }
 
   /// [items] in due-date buckets, in order, skipping empty ones.
@@ -198,7 +202,7 @@ class _TasksScreenState extends State<TasksScreen> {
         padding: const EdgeInsets.only(bottom: 10),
         child: HomeTaskRow(
           task: task,
-          onTap: () => _openLecture(task),
+          onTap: () => _openDetail(task),
           onToggle: () => _toggle(task),
         ),
       ),

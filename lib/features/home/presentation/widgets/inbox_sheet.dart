@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:go_router/go_router.dart';
+import 'item_detail_sheet.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../recording/data/local/recording_feed.dart';
@@ -164,10 +165,13 @@ class _InboxSheetState extends State<InboxSheet> {
                                 _dueLabel(task.dueAt!),
                                 ?task.subjectName,
                               ].join(' · '),
-                              onTap: () => _go(
-                                '/recording/${task.recordingId}'
-                                '?title=${Uri.encodeComponent(task.recordingTitle)}',
-                              ),
+                              // The task itself, not the lecture it came out
+                              // of. Closing the inbox first so the detail is
+                              // not stacked on top of it.
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                ItemDetailSheet.showTask(context, task: task);
+                              },
                             ),
                         ],
                         if (_awaiting.isNotEmpty) ...[

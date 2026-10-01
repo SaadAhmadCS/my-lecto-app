@@ -7,6 +7,7 @@ import '../../../../core/routes/app_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
 import '../../../../shared/widgets/page_title.dart';
+import '../widgets/item_detail_sheet.dart';
 import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../subjects/data/subject_dao.dart';
@@ -56,13 +57,9 @@ class _QuizzesScreenState extends State<QuizzesScreen> {
     _isLoading = false;
   }
 
+  /// What the quiz or deadline is, rather than the lecture that mentioned it.
   void _open(UpcomingItem item) {
-    context
-        .push(
-          '/recording/${item.recordingId}'
-          '?title=${Uri.encodeComponent(item.recordingTitle)}',
-        )
-        .then((_) => _load());
+    ItemDetailSheet.showUpcoming(context, item: item).then((_) => _load());
   }
 
   void _prepare([UpcomingItem? item]) {

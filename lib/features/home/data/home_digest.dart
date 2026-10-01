@@ -131,6 +131,13 @@ class UpcomingItem {
   /// What it covers, its format, how to submit — whatever the lecture said.
   final String? details;
 
+  /// Set when a class representative announced this rather than a lecture
+  /// mentioning it. There is no lecture to open in that case.
+  final String? postId;
+
+  /// Who announced it.
+  final String? postedBy;
+
   const UpcomingItem({
     required this.title,
     required this.rawDate,
@@ -142,7 +149,12 @@ class UpcomingItem {
     this.subjectName,
     this.subjectColor,
     this.details,
+    this.postId,
+    this.postedBy,
   });
+
+  /// Announced by a CR, rather than found in a lecture.
+  bool get fromClass => postId != null;
 
   /// Whole days from today. Negative once it has passed.
   int? get daysAway {
@@ -383,6 +395,8 @@ class HomeDigestBuilder {
               subjectName: post.subjectName,
               subjectColor: post.subjectColor,
               details: post.body,
+              postId: post.id,
+              postedBy: post.author,
             ),
           );
         }
