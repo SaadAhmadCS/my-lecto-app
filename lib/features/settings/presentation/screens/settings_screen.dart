@@ -36,6 +36,26 @@ import '../../../../core/update/update_prompt.dart';
 /// The app's version, shown in Settings and attached to feedback.
 const String appVersion = '1.0.0';
 
+/// What a settings row showed last time, held for the life of the app.
+///
+/// Every row here loads its own fact — your name, the cache size, the backlog,
+/// whether you are a verified CR — and each one used to draw a placeholder
+/// first and the truth a moment later. Opening the tab replayed that flash of
+/// wrong values on every single visit, which does not read as loading. It
+/// reads as the page glitching, and it makes somebody doubt what they just
+/// saw.
+///
+/// Remembering the last value means the second visit onwards opens on the
+/// truth, and the only thing that ever changes on screen is information that
+/// has genuinely changed.
+class _Last<T> {
+  T? _value;
+
+  T or(T fallback) => _value ?? fallback;
+
+  T remember(T fresh) => _value = fresh;
+}
+
 /// Settings screen — you, your week, and how the app behaves.
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
@@ -182,8 +202,11 @@ class _ProfileCard extends StatefulWidget {
 }
 
 class _ProfileCardState extends State<_ProfileCard> {
-  String _name = '';
-  int _lectures = 0;
+  static final _lastName = _Last<String>();
+  static final _lastLectures = _Last<int>();
+
+  String _name = _lastName.or('');
+  int _lectures = _lastLectures.or(0);
 
   @override
   void initState() {
@@ -197,8 +220,8 @@ class _ProfileCardState extends State<_ProfileCard> {
     final lectures = await feed.total();
     if (!mounted) return;
     setState(() {
-      _name = name;
-      _lectures = lectures;
+      _name = _lastName.remember(name);
+      _lectures = _lastLectures.remember(lectures);
     });
   }
 
@@ -396,13 +419,19 @@ class _TranscriptionLanguageTile extends StatefulWidget {
 
 class _TranscriptionLanguageTileState
     extends State<_TranscriptionLanguageTile> {
-  TranscriptionLanguage _language = TranscriptionLanguage.auto;
+  static final _lastLanguage = _Last<TranscriptionLanguage>();
+
+  TranscriptionLanguage _language = _lastLanguage.or(
+    TranscriptionLanguage.auto,
+  );
 
   @override
   void initState() {
     super.initState();
     TranscriptionLanguage.load().then((language) {
-      if (mounted) setState(() => _language = language);
+      if (mounted) {
+        setState(() => _language = _lastLanguage.remember(language));
+      }
     });
   }
 
@@ -529,7 +558,9 @@ class _BecomeCrTile extends StatefulWidget {
 }
 
 class _BecomeCrTileState extends State<_BecomeCrTile> {
-  CrStatus _status = CrStatus.unknown;
+  static final _lastStatus = _Last<CrStatus>();
+
+  CrStatus _status = _lastStatus.or(CrStatus.unknown);
 
   @override
   void initState() {
@@ -548,7 +579,7 @@ class _BecomeCrTileState extends State<_BecomeCrTile> {
     // forever.
     if (!await ClassServer.hasIdentity()) return;
     final status = await ClassServer.crStatus();
-    if (mounted) setState(() => _status = status);
+    if (mounted) setState(() => _status = _lastStatus.remember(status));
   }
 
   @override
@@ -615,9 +646,12 @@ class _StudyTimeTile extends StatefulWidget {
 }
 
 class _StudyTimeTileState extends State<_StudyTimeTile> {
+  static final _lastBacklog = _Last<StudyBacklog>();
+  static final _lastClassDay = _Last<bool>();
+
   StudyPlan _plan = StudyPlanStore.cached ?? const StudyPlan();
-  StudyBacklog _backlog = const StudyBacklog.empty();
-  bool _classDay = true;
+  StudyBacklog _backlog = _lastBacklog.or(const StudyBacklog.empty());
+  bool _classDay = _lastClassDay.or(true);
 
   @override
   void initState() {
@@ -632,8 +666,8 @@ class _StudyTimeTileState extends State<_StudyTimeTile> {
     if (!mounted) return;
     setState(() {
       _plan = plan;
-      _backlog = backlog;
-      _classDay = days.contains(DateTime.now().weekday);
+      _backlog = _lastBacklog.remember(backlog);
+      _classDay = _lastClassDay.remember(days.contains(DateTime.now().weekday));
     });
   }
 
@@ -666,7 +700,9 @@ class _ClearCacheTile extends StatefulWidget {
 }
 
 class _ClearCacheTileState extends State<_ClearCacheTile> {
-  int _bytes = 0;
+  static final _lastBytes = _Last<int>();
+
+  int _bytes = _lastBytes.or(0);
   bool _isWorking = false;
 
   @override
@@ -677,7 +713,7 @@ class _ClearCacheTileState extends State<_ClearCacheTile> {
 
   Future<void> _measure() async {
     final bytes = await AudioMergeService.cacheSize();
-    if (mounted) setState(() => _bytes = bytes);
+    if (mounted) setState(() => _bytes = _lastBytes.remember(bytes));
   }
 
   Future<void> _clear() async {
@@ -734,8 +770,9 @@ class _TimetableCard extends StatefulWidget {
 
 class _TimetableCardState extends State<_TimetableCard> {
   static const _ink = Color(0xFF7A5B0B);
+  static final _lastSummary = _Last<String>();
 
-  String _summary = '';
+  String _summary = _lastSummary.or('');
 
   @override
   void initState() {
@@ -750,10 +787,12 @@ class _TimetableCardState extends State<_TimetableCard> {
     final on = await reminders.isEnabled();
     if (!mounted) return;
     setState(() {
-      _summary = slots.isEmpty
-          ? 'Get a nudge to record when class starts'
-          : '${slots.length} class${slots.length == 1 ? '' : 'es'} a week · '
-                'reminders ${on ? 'on' : 'off'}';
+      _summary = _lastSummary.remember(
+        slots.isEmpty
+            ? 'Get a nudge to record when class starts'
+            : '${slots.length} class${slots.length == 1 ? '' : 'es'} a week · '
+                  'reminders ${on ? 'on' : 'off'}',
+      );
     });
   }
 
