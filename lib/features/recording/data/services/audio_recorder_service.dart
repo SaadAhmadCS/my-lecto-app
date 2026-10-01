@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
+import 'audio_cleanup_service.dart';
 import 'storage_monitor_service.dart';
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/services/foreground_recording_service.dart';
@@ -37,6 +38,25 @@ class AudioRecorderService {
   bool _maxDurationWarned = false;
   bool _maxDurationReached = false;
   String _recordingsBasePath = '';
+
+  /// What to say when there is no room to record.
+  ///
+  /// Checks whether any of it can be had back before saying so, because
+  /// pointing somebody at an empty screen is worse than saying nothing.
+  Future<String> _noSpaceMessage() async {
+    try {
+      final freeable = await const AudioCleanupService().freeable();
+      final bytes = freeable.fold<int>(0, (sum, l) => sum + l.bytes);
+      if (bytes > 0) {
+        return 'Not enough space to record. '
+            '${AudioCleanupService.size(bytes)} of old lecture audio can go '
+            'in Settings → Free up space — your notes are kept.';
+      }
+    } catch (_) {
+      // Fall through to the plain message rather than fail to say anything.
+    }
+    return 'Not enough space on your phone to record.';
+  }
 
   AudioRecorderService({required StorageMonitorService storageMonitor})
     : _storageMonitor = storageMonitor;
@@ -75,9 +95,11 @@ class AudioRecorderService {
     // Check storage
     final storageStatus = await _storageMonitor.checkStorage();
     if (!storageStatus.canRecord) {
-      _eventController.add(
-        const RecordingEvent.error('Not enough storage space to record'),
-      );
+      // Say what can be done about it. "Not enough storage space to record"
+      // on its own is a dead end five minutes before a lecture — and most of
+      // the time the space is sitting in old audio whose notes were made
+      // weeks ago.
+      _eventController.add(RecordingEvent.error(await _noSpaceMessage()));
       return;
     }
 

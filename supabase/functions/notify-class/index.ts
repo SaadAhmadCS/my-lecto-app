@@ -100,7 +100,8 @@ Deno.serve(async (req) => {
   const dead: string[] = []
   let sent = 0
 
-  for (const token of tokens) {
+  /** Send to one phone. Returns its token if the token is dead. */
+  async function send(token: string): Promise<string | null> {
     const res = await fetch(
       `https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`,
       {
@@ -122,10 +123,22 @@ Deno.serve(async (req) => {
         }),
       },
     )
-    if (res.ok) sent++
+    if (res.ok) { sent++; return null }
     // 404 or 403 means the app was uninstalled or the token was reissued.
     // Left alone these accumulate and every send gets slower forever.
-    else if (res.status === 404 || res.status === 403) dead.push(token)
+    if (res.status === 404 || res.status === 403) return token
+    return null
+  }
+
+  // Ten at a time rather than one after another. A class of fifty sent in
+  // sequence is fifty round trips to Google end to end — fifteen seconds for
+  // a message whose whole point is that it arrives now, and long enough that
+  // a bigger class would start running into the function's own time limit.
+  // Ten keeps it a couple of seconds without opening fifty sockets at once.
+  const BATCH = 10
+  for (let i = 0; i < tokens.length; i += BATCH) {
+    const results = await Promise.all(tokens.slice(i, i + BATCH).map(send))
+    for (const token of results) if (token) dead.push(token)
   }
 
   if (dead.length > 0) {

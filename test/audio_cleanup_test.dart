@@ -122,6 +122,23 @@ void main() {
     expect(left, isNot(contains('old')));
   });
 
+  test('a file already gone is still reported honestly', () async {
+    // The rows exist and the files do not — Android cleared them, or a
+    // restore brought the database back without them. Reporting "0 bytes
+    // freed" while removing a gigabyte of rows is worse than an estimate.
+    await lecture(
+      'a',
+      daysAgo: 30,
+      bytes: 42 * 1024 * 1024,
+      notes: '## Summary',
+    );
+
+    final freed = await service.free('a');
+
+    expect(freed, 42 * 1024 * 1024);
+    expect(await db.query('audio_chunks'), isEmpty);
+  });
+
   group('sizes read the way somebody would say them', () {
     test('rounds sensibly', () {
       expect(AudioCleanupService.size(900), '900 bytes');

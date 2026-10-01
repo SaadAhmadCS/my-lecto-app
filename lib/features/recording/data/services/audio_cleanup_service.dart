@@ -118,12 +118,19 @@ class AudioCleanupService {
     var freed = 0;
     for (final chunk in chunks) {
       final path = chunk['file_path'] as String?;
+      final recorded = (chunk['size_bytes'] as int?) ?? 0;
       if (path == null) continue;
       try {
         final file = File(path);
         if (await file.exists()) {
           freed += await file.length();
           await file.delete();
+        } else {
+          // Already gone — Android cleared it, or a restore brought the rows
+          // back without the files. The row still has to go, and the size it
+          // recorded is the honest thing to report: saying "0 bytes freed"
+          // while removing a gigabyte of rows is worse than an estimate.
+          freed += recorded;
         }
       } catch (e) {
         // A file that will not delete is worth carrying on past: the rest of
