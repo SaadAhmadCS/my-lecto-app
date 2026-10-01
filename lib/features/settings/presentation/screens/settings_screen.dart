@@ -34,7 +34,7 @@ import '../../../class_space/data/enrolment_store.dart';
 import '../../../../core/update/update_prompt.dart';
 
 /// The app's version, shown in Settings and attached to feedback.
-const String appVersion = '1.1.0';
+const String appVersion = '1.1.1';
 
 /// What a settings row showed last time, held for the life of the app.
 ///
