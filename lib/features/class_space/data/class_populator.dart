@@ -52,8 +52,23 @@ class ClassPopulator {
   static const _maxPages = 5;
   static const _uuid = Uuid();
 
+  /// A run already in progress, if there is one.
+  ///
+  /// This is started from two places — once the app is on screen, and again
+  /// when somebody comes back from joining a class — and the two can overlap.
+  /// Both would delete this subject's timetable and then insert it, and the
+  /// second delete lands before the first insert: the class then appears on
+  /// the timetable twice, which is what it looked like on a real phone.
+  static Future<Populated>? _running;
+
   /// Pull everything new and write it in.
-  Future<Populated> run() async {
+  ///
+  /// One at a time: a second caller waits for the first and gets its answer.
+  Future<Populated> run() => _running ??= _run().whenComplete(() {
+    _running = null;
+  });
+
+  Future<Populated> _run() async {
     if (!ClassServer.isConfigured) return const Populated();
     await ClassServer.init();
 
@@ -265,6 +280,10 @@ class ClassPopulator {
   /// a timetable, and when a room changes it changes on forty phones. Only
   /// rows carrying a `class_subject_id` are touched — anything they added
   /// themselves stays, even for the same subject.
+  @visibleForTesting
+  Future<void> syncTimetableForTesting(List<EnrolledSubject> approved) async =>
+      _syncTimetable(await RecordingDatabase.database, approved);
+
   Future<void> _syncTimetable(
     Database db,
     List<EnrolledSubject> approved,
@@ -282,6 +301,21 @@ class ClassPopulator {
       );
 
       for (final slot in subject.slots) {
+        // The same class, already on their timetable because they typed or
+        // imported it themselves before joining. Keeping both shows the
+        // lecture twice and, worse, fires two reminders for it — so the
+        // student's own copy of a class the class now provides goes, and the
+        // authoritative one stays. Only an exact match on the day and the
+        // start: anything else is a different class they know about and we
+        // do not.
+        await db.delete(
+          'timetable_slots',
+          where:
+              'subject_id = ? AND class_subject_id IS NULL '
+              'AND weekday = ? AND start_minute = ?',
+          whereArgs: [localId, slot.weekday, slot.startMinute],
+        );
+
         await db.insert('timetable_slots', {
           'id': _uuid.v4(),
           'subject_id': localId,
