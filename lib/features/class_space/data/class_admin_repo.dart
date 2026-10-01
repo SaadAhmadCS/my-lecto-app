@@ -116,7 +116,10 @@ class ClassAdminRepo {
             'profiles(display_name))',
           )
           .eq('class_id', classId)
-          .order('name');
+          // Ascending, explicitly: this client's `order` defaults to
+          // descending, which listed a CR's ten subjects backwards and split
+          // each lab from the course it belongs to.
+          .order('name', ascending: true);
 
       final subjects = <ManagedSubject>[];
       for (final raw in (subjectRows as List)) {

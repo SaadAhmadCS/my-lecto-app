@@ -181,7 +181,8 @@ class LecturePostsRepo {
       if (when != null) {
         query = query.gt('created_at', when.toUtc().toIso8601String());
       }
-      final rows = await query.order('created_at');
+      // Oldest first, so lectures are written in the order they happened.
+      final rows = await query.order('created_at', ascending: true);
       return [
         for (final raw in (rows as List))
           ?PostedLecture.fromJson((raw as Map).cast<String, dynamic>(), me),
