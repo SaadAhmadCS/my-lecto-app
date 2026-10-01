@@ -6,6 +6,7 @@
 --
 --   admin_overview   the dashboard: totals, CR requests, every class, health
 --   admin_class      one class in full: subjects, people, what has happened
+--   admin_subject    one subject: who is in it, who is waiting, who records
 --   admin_find       look somebody up by name, for when they ask for help
 --   admin_activity   daily numbers for the chart
 --   decide_cr        approve or refuse a request, with a note back
@@ -193,6 +194,20 @@ begin
                    'is_lab',    s.is_lab,
                    'slots',     (select count(*) from public.subject_slots sl
                                  where sl.subject_id = s.id),
+                   -- The weekly times themselves, not only how many there
+                   -- are. "The timetable is wrong" is the commonest thing a
+                   -- CR says, and the portal could not show the timetable.
+                   'times', coalesce((
+                     select jsonb_agg(
+                              jsonb_build_object(
+                                'weekday', sl.weekday,
+                                'start',   sl.start_minute,
+                                'end',     sl.end_minute,
+                                'room',    sl.room
+                              ) order by sl.weekday, sl.start_minute
+                            )
+                     from public.subject_slots sl where sl.subject_id = s.id
+                   ), '[]'::jsonb),
                    'students',  (select count(*) from public.enrollments e
                                  where e.subject_id = s.id
                                    and e.status = 'approved'),
@@ -237,24 +252,38 @@ begin
           group by e.user_id, p.display_name, c.id
         ) t
       ), '[]'::jsonb),
+      -- `select *` across a join gave this derived table two columns called
+      -- `created_at` and two called `id`, so every reference to one of them
+      -- was ambiguous and the whole function raised 42702. Nothing in the
+      -- portal that opened a class worked, and the page said nothing about
+      -- it. Naming each column is the fix, and it also hands back the id so
+      -- a lecture published by mistake can be taken down.
       'recent_lectures', coalesce((
         select jsonb_agg(
                  jsonb_build_object(
-                   'subject', s.name,
-                   'title',   lp.title,
-                   'author',  lp.author_name,
-                   'date',    lp.lecture_date,
-                   'thanks',  lp.thanks,
-                   'at',      lp.created_at
-                 ) order by lp.created_at desc
+                   'id',      l.id,
+                   'subject', l.subject,
+                   'title',   l.title,
+                   'author',  l.author,
+                   'date',    l.lecture_date,
+                   'thanks',  l.thanks,
+                   'at',      l.at
+                 ) order by l.at desc
                )
         from (
-          select * from public.lecture_posts lp2
-          join public.class_subjects s2 on s2.id = lp2.subject_id
-          where s2.class_id = c.id
-          order by lp2.created_at desc limit 15
-        ) lp
-        join public.class_subjects s on s.id = lp.subject_id
+          select lp.id,
+                 s.name         as subject,
+                 lp.title,
+                 lp.author_name as author,
+                 lp.lecture_date,
+                 lp.thanks,
+                 lp.created_at  as at
+          from public.lecture_posts lp
+          join public.class_subjects s on s.id = lp.subject_id
+          where s.class_id = c.id
+          order by lp.created_at desc
+          limit 15
+        ) l
       ), '[]'::jsonb),
       'recent_posts', coalesce((
         select jsonb_agg(
@@ -276,6 +305,86 @@ begin
       ), '[]'::jsonb)
     )
     from public.classes c where c.id = p_class
+  );
+end;
+$fn$;
+
+-- ---------------------------------------------------------------------------
+-- One subject, in full
+-- ---------------------------------------------------------------------------
+--
+-- The level everything actually happens at. Enrolment is approved per
+-- subject, recording is named per subject, and a lecture belongs to one --
+-- so "nobody is recording Databases" and "she is still waiting for Networks"
+-- are both answered here and nowhere else.
+
+create or replace function public.admin_subject(p_subject uuid)
+returns jsonb language plpgsql security definer stable
+set search_path = public as $fn$
+begin
+  if not public.is_admin() then
+    raise exception 'not an admin';
+  end if;
+
+  return (
+    select jsonb_build_object(
+      'id',       s.id,
+      'class_id', s.class_id,
+      'class',    c.name,
+      'name',     s.name,
+      'teacher',  s.teacher,
+      'is_lab',   s.is_lab,
+      'times', coalesce((
+        select jsonb_agg(
+                 jsonb_build_object(
+                   'weekday', sl.weekday,
+                   'start',   sl.start_minute,
+                   'end',     sl.end_minute,
+                   'room',    sl.room
+                 ) order by sl.weekday, sl.start_minute
+               )
+        from public.subject_slots sl where sl.subject_id = s.id
+      ), '[]'::jsonb),
+      -- Waiting first: they are the ones being kept out of their own class.
+      'people', coalesce((
+        select jsonb_agg(
+                 jsonb_build_object(
+                   'user_id', e.user_id,
+                   'name',    coalesce(p.display_name, 'Someone'),
+                   'status',  e.status,
+                   'records', e.is_recorder,
+                   'asked',   e.requested_at
+                 ) order by (e.status = 'pending') desc,
+                            coalesce(p.display_name, 'Someone')
+               )
+        from public.enrollments e
+        left join public.profiles p on p.user_id = e.user_id
+        where e.subject_id = s.id
+      ), '[]'::jsonb),
+      'lectures', coalesce((
+        select jsonb_agg(
+                 jsonb_build_object(
+                   'id',     l.id,
+                   'title',  l.title,
+                   'author', l.author,
+                   'date',   l.lecture_date,
+                   'thanks', l.thanks,
+                   'at',     l.at
+                 ) order by l.at desc
+               )
+        from (
+          select lp.id, lp.title, lp.author_name as author, lp.lecture_date,
+                 lp.thanks, lp.created_at as at
+          from public.lecture_posts lp
+          where lp.subject_id = s.id
+          order by lp.created_at desc
+          limit 20
+        ) l
+      ), '[]'::jsonb)
+    )
+    from public.class_subjects s
+    join public.classes c on c.id = s.class_id
+    where s.id = p_subject
   );
 end;
 $fn$;
@@ -314,12 +423,16 @@ begin
                'enrolments', coalesce((
                  select jsonb_agg(
                           jsonb_build_object(
-                            'class',    c.name,
-                            'class_id', c.id,
-                            'subject',  s.name,
-                            'status',   e.status,
-                            'records',  e.is_recorder,
-                            'asked',    e.requested_at
+                            'class',      c.name,
+                            'class_id',   c.id,
+                            'subject',    s.name,
+                            -- So support can approve the one subject they are
+                            -- stuck on from here, which is where the message
+                            -- "my app is not showing Networks" ends up.
+                            'subject_id', s.id,
+                            'status',     e.status,
+                            'records',    e.is_recorder,
+                            'asked',      e.requested_at
                           ) order by c.name, s.name
                         )
                  from public.enrollments e
@@ -450,6 +563,74 @@ begin
       get diagnostics n = row_count;
       result := jsonb_build_object('approved', n);
 
+    -- One subject's queue. A CR who has stopped approving usually has one
+    -- subject nobody can get into, not a whole class.
+    when 'approve_subject' then
+      update public.enrollments
+         set status = 'approved', decided_at = now()
+       where subject_id = p_id and status = 'pending';
+      get diagnostics n = row_count;
+      result := jsonb_build_object('approved', n);
+
+    when 'approve_one' then
+      update public.enrollments
+         set status = 'approved', decided_at = now()
+       where subject_id = p_id and user_id = p_user;
+      get diagnostics n = row_count;
+      if n = 0 then
+        raise exception 'they have not asked for that subject';
+      end if;
+
+    when 'remove_enrolment' then
+      delete from public.enrollments
+       where subject_id = p_id and user_id = p_user;
+      get diagnostics n = row_count;
+      if n = 0 then
+        raise exception 'they are not in that subject';
+      end if;
+
+    -- Naming a recorder is the CR's job, but a subject with nobody recording
+    -- is the one failure the class feels every week, so support can do it.
+    -- Approving them at the same time: somebody has to be in the subject to
+    -- record it, and doing one without the other is never what was meant.
+    when 'set_recorder' then
+      update public.enrollments
+         set is_recorder = true,
+             status      = 'approved',
+             decided_at  = coalesce(decided_at, now())
+       where subject_id = p_id and user_id = p_user;
+      get diagnostics n = row_count;
+      if n = 0 then
+        raise exception 'they have not asked for that subject';
+      end if;
+
+    when 'clear_recorder' then
+      update public.enrollments set is_recorder = false
+       where subject_id = p_id and user_id = p_user;
+
+    -- A lecture published to the wrong subject, or notes that came back
+    -- wrong. It leaves everybody's phone the next time they open the app.
+    when 'drop_lecture' then
+      delete from public.lecture_posts where id = p_id;
+      get diagnostics n = row_count;
+      if n = 0 then
+        raise exception 'no such lecture';
+      end if;
+
+    -- Somebody who joined the wrong section. Their own recordings and notes
+    -- live on their phone and are not touched; this only takes them out of
+    -- this class's subjects.
+    when 'remove_person' then
+      delete from public.enrollments e
+       using public.class_subjects s
+       where s.id = e.subject_id
+         and s.class_id = p_class
+         and e.user_id = p_user;
+      get diagnostics n = row_count;
+      delete from public.class_crs
+       where class_id = p_class and user_id = p_user;
+      result := jsonb_build_object('removed', n);
+
     when 'make_cr' then
       insert into public.class_crs (class_id, user_id)
       values (p_class, p_user)
@@ -475,6 +656,7 @@ $fn$;
 
 revoke all on function public.admin_overview() from public;
 revoke all on function public.admin_class(uuid) from public;
+revoke all on function public.admin_subject(uuid) from public;
 revoke all on function public.admin_find(text) from public;
 revoke all on function public.admin_activity(int) from public;
 revoke all on function public.decide_cr(uuid, boolean, text) from public;
@@ -482,6 +664,7 @@ revoke all on function public.admin_act(text, uuid, uuid, uuid) from public;
 
 grant execute on function public.admin_overview() to authenticated;
 grant execute on function public.admin_class(uuid) to authenticated;
+grant execute on function public.admin_subject(uuid) to authenticated;
 grant execute on function public.admin_find(text) to authenticated;
 grant execute on function public.admin_activity(int) to authenticated;
 grant execute on function public.decide_cr(uuid, boolean, text) to authenticated;
