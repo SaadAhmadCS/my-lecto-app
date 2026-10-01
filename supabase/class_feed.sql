@@ -7,6 +7,17 @@
 
 begin;
 
+-- The one-argument version from before paging. Postgres keeps both as
+-- separate functions, and then a call with only p_since cannot be resolved:
+--
+--   PGRST203: Could not choose the best candidate function
+--
+-- Which is not a theoretical problem. Every copy of the app already on a
+-- phone sends one argument, so leaving the old one here breaks exactly the
+-- people who have not updated yet. Dropping it lets their call fall through
+-- to the new function's default.
+drop function if exists public.my_feed(timestamptz);
+
 -- ---------------------------------------------------------------------------
 -- The feed
 -- ---------------------------------------------------------------------------
