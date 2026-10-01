@@ -144,6 +144,17 @@ create index if not exists idx_class_subjects_class
 -- Registering a phone
 -- ---------------------------------------------------------------------------
 --
+-- device_tokens is the one table that survived the rewrite, because it holds
+-- nothing worth dropping and `create table if not exists` left it alone. That
+-- is exactly the problem: it kept the old shape, including a NOT NULL
+-- section_id for sections that no longer exist, so every registration failed
+-- with 23502 even after the policy was fixed.
+--
+-- A phone is reachable by the person holding it now, not by a class: somebody
+-- taking subjects in two sections has one phone, and would otherwise have
+-- been registered twice and pushed twice for one announcement.
+alter table public.device_tokens drop column if exists section_id;
+--
 -- `device_tokens` has no select policy on purpose: who is in the class and
 -- how to reach them is not something a member needs to read. But an upsert
 -- has to look for the row it might be replacing, so every registration was
