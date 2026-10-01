@@ -83,10 +83,12 @@ class PushService {
     final client = ClassServer.client;
     if (client == null || userId == null) return;
     try {
-      await client.from('device_tokens').upsert({
-        'token': token,
-        'user_id': userId,
-      }, onConflict: 'token');
+      // Through a function, not a direct upsert. The table has no select
+      // policy — who is in the class and how to reach them is not something
+      // a member needs to read — and an upsert has to look for the row it
+      // might replace, so every registration was refused and no push could
+      // ever arrive.
+      await client.rpc('register_push_token', params: {'p_token': token});
     } catch (e) {
       debugPrint('PushService: could not register the token ($e)');
     }
@@ -130,7 +132,7 @@ class PushService {
       final token = await FirebaseMessaging.instance.getToken();
       final client = ClassServer.client;
       if (token != null && client != null) {
-        await client.from('device_tokens').delete().eq('token', token);
+        await client.rpc('forget_push_token', params: {'p_token': token});
       }
       await FirebaseMessaging.instance.deleteToken();
     } catch (e) {

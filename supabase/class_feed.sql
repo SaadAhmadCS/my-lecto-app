@@ -141,6 +141,55 @@ create index if not exists idx_class_subjects_class
   on public.class_subjects (class_id);
 
 -- ---------------------------------------------------------------------------
+-- Registering a phone
+-- ---------------------------------------------------------------------------
+--
+-- `device_tokens` has no select policy on purpose: who is in the class and
+-- how to reach them is not something a member needs to read. But an upsert
+-- has to look for the row it might be replacing, so every registration was
+-- refused:
+--
+--   42501: new row violates row-level security policy for "device_tokens"
+--
+-- which meant no phone was ever registered and no push could ever arrive.
+-- A function with its own rights does the upsert instead, so the table stays
+-- unreadable and a phone can still say where it is.
+create or replace function public.register_push_token(p_token text)
+returns void language plpgsql security definer
+set search_path = public as $fn$
+begin
+  if auth.uid() is null then
+    raise exception 'not signed in';
+  end if;
+  if coalesce(trim(p_token), '') = '' then
+    return;
+  end if;
+
+  -- One row per phone. Reinstalling must not leave a dead token behind
+  -- collecting failures forever, and a phone that changes hands must not
+  -- keep receiving the old owner's class.
+  insert into public.device_tokens (token, user_id, updated_at)
+  values (trim(p_token), auth.uid(), now())
+  on conflict (token) do update
+    set user_id = excluded.user_id, updated_at = now();
+end;
+$fn$;
+
+revoke all on function public.register_push_token(text) from public;
+grant execute on function public.register_push_token(text) to authenticated;
+
+-- Letting go of a phone, for somebody leaving every class they were in.
+create or replace function public.forget_push_token(p_token text)
+returns void language sql security definer
+set search_path = public as $fn$
+  delete from public.device_tokens
+  where token = p_token and user_id = auth.uid();
+$fn$;
+
+revoke all on function public.forget_push_token(text) from public;
+grant execute on function public.forget_push_token(text) to authenticated;
+
+-- ---------------------------------------------------------------------------
 -- The push
 -- ---------------------------------------------------------------------------
 --
