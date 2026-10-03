@@ -11,8 +11,17 @@
 --   admin_activity   daily numbers for the chart
 --   decide_cr        approve or refuse a request, with a note back
 --   admin_act        the handful of things support actually has to do
+--
+-- Needs new_view_code() from study_site.sql for its 'new_view_code' action.
+-- Run that file first if you have not.
 
 begin;
+
+-- The study site's read-only code. Declared here as well as in
+-- study_site.sql, because these files get pasted into the SQL editor in
+-- whatever order somebody remembers, and neither should fail because the
+-- other has not been run yet.
+alter table public.classes add column if not exists view_code text;
 
 -- ---------------------------------------------------------------------------
 -- The dashboard
@@ -62,6 +71,7 @@ begin
                  'university',  c.university,
                  'department',  c.department,
                  'join_code',   c.join_code,
+                 'view_code',   c.view_code,
                  'created_at',  c.created_at,
                  'crs', coalesce((
                    select jsonb_agg(p.display_name order by p.display_name)
@@ -182,6 +192,7 @@ begin
       'id',        c.id,
       'name',      c.name,
       'join_code', c.join_code,
+      'view_code', c.view_code,
       'university', c.university,
       'department', c.department,
       'created_at', c.created_at,
@@ -552,6 +563,15 @@ begin
       code := public.new_join_code();
       update public.classes set join_code = code where id = p_class;
       result := jsonb_build_object('join_code', code);
+
+    -- The study site's code, changed on its own. Doing this does not touch
+    -- the join code, so nobody is thrown out of the class and nobody who was
+    -- about to join has to be given anything new -- only the people reading
+    -- on a laptop need the new one.
+    when 'new_view_code' then
+      code := public.new_view_code();
+      update public.classes set view_code = code where id = p_class;
+      result := jsonb_build_object('view_code', code);
 
     when 'approve_all' then
       update public.enrollments e
