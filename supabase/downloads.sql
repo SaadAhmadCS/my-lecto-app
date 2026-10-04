@@ -35,6 +35,11 @@ create table if not exists public.download_requests (
 
   -- The one-time ticket to the file. Random, not derived from anything about
   -- the person, so the token says nothing if it leaks on its own.
+  -- pgcrypto lives in the `extensions` schema on Supabase, not in public, so
+  -- every function below that reaches for gen_random_bytes has to say so in
+  -- its search_path. Getting this wrong fails only on the happy path -- the
+  -- validation branches return before they ever generate a token -- which is
+  -- exactly the kind of bug that reaches a student rather than a test.
   token       text not null unique default encode(gen_random_bytes(24), 'hex'),
   claimed_at  timestamptz,
   claims      int not null default 0,
@@ -76,7 +81,7 @@ create or replace function public.request_download(
   p_version    text default null
 )
 returns jsonb language plpgsql security definer
-set search_path = public as $fn$
+set search_path = public, extensions as $fn$
 declare
   name_  text := nullif(btrim(coalesce(p_name, '')), '');
   uni    text := nullif(btrim(coalesce(p_university, '')), '');
@@ -143,7 +148,7 @@ $fn$;
 -- interesting number anyway.
 create or replace function public.claim_download(p_token text)
 returns jsonb language plpgsql security definer
-set search_path = public as $fn$
+set search_path = public, extensions as $fn$
 declare
   row public.download_requests%rowtype;
 begin
@@ -170,7 +175,7 @@ $fn$;
 
 create or replace function public.admin_downloads(p_query text default null)
 returns jsonb language plpgsql security definer stable
-set search_path = public as $fn$
+set search_path = public, extensions as $fn$
 declare
   q text := nullif(btrim(coalesce(p_query, '')), '');
 begin
@@ -239,7 +244,7 @@ $fn$;
 -- Removing somebody who asks to be removed, which they are entitled to do.
 create or replace function public.forget_download(p_id uuid)
 returns void language plpgsql security definer
-set search_path = public as $fn$
+set search_path = public, extensions as $fn$
 begin
   if not public.is_admin() then
     raise exception 'not an admin';
