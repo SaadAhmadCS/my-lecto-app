@@ -115,7 +115,7 @@ class SettingsScreen extends StatelessWidget {
             ),
             _buildSection(
               title: 'Study time',
-              children: const [_StudyTimeTile()],
+              children: const [_StudyTimeTile(), _LaptopTile()],
             ),
             _buildSection(
               title: 'Privacy & data',
@@ -681,6 +681,24 @@ class _FreeSpaceTileState extends State<_FreeSpaceTile> {
       Feel.select();
       await context.push(AppRoutes.freeSpace);
       await _measure();
+    },
+  );
+}
+
+/// Reading your own notes on a laptop, for a lecture theatre where taking
+/// your phone out looks like not paying attention.
+class _LaptopTile extends StatelessWidget {
+  const _LaptopTile();
+
+  @override
+  Widget build(BuildContext context) => _SettingsTile(
+    icon: Icons.laptop_mac_rounded,
+    color: AppColors.inkSky,
+    title: 'Study on a laptop',
+    subtitle: 'Send your notes to a browser for half an hour',
+    onTap: () {
+      Feel.select();
+      context.push(AppRoutes.studyOnLaptop);
     },
   );
 }

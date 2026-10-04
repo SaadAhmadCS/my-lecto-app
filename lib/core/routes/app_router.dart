@@ -20,6 +20,7 @@ import '../../features/transcript/presentation/screens/transcripts_screen.dart';
 import '../../features/class_space/presentation/become_cr_screen.dart';
 import '../../features/privacy/presentation/privacy_screen.dart';
 import '../../features/recording/presentation/screens/free_space_screen.dart';
+import '../../features/handoff/presentation/study_on_laptop_screen.dart';
 import '../../features/class_space/presentation/join_class_screen.dart';
 import '../../features/class_space/presentation/manage_class_screen.dart';
 import '../../features/onboarding/presentation/onboarding_screen.dart';
@@ -45,6 +46,7 @@ class AppRoutes {
   static const String timetableImport = '/timetable-import';
   static const String privacy = '/privacy';
   static const String freeSpace = '/free-space';
+  static const String studyOnLaptop = '/study-on-laptop';
   static const String classJoin = '/class/join';
   static const String classCr = '/class/cr';
   static const String classManage = '/class/manage';
@@ -151,6 +153,10 @@ class AppRouter {
       GoRoute(
         path: AppRoutes.freeSpace,
         builder: (context, state) => const FreeSpaceScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.studyOnLaptop,
+        builder: (context, state) => const StudyOnLaptopScreen(),
       ),
       GoRoute(
         path: AppRoutes.privacy,
