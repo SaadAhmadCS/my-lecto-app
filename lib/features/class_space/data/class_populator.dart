@@ -395,6 +395,52 @@ class ClassPopulator {
         continue;
       }
 
+      // Not seen before as a class lecture — but this phone may have recorded
+      // the very same class itself. Somebody who records a lecture and then
+      // has it published by a recorder would otherwise find it twice in their
+      // subject, once as theirs and once as the class's, which is the sort of
+      // thing that makes people stop trusting a list.
+      final day = (row['lecture_date'] as String?)?.trim();
+      if (day != null && day.isNotEmpty) {
+        final mine = await db.query(
+          'recordings',
+          columns: ['id', 'notes_markdown'],
+          where: 'subject_id = ? AND date(created_at) = ? '
+              'AND from_note_id IS NULL',
+          whereArgs: [localId, day],
+          limit: 1,
+        );
+
+        if (mine.isNotEmpty) {
+          final theirs = (mine.first['notes_markdown'] as String?)?.trim();
+          if (theirs != null && theirs.isNotEmpty) {
+            // They already made their own notes for this class. Theirs stay
+            // theirs: a recorder publishing the same lecture does not get to
+            // overwrite the notes somebody wrote for themselves, and it does
+            // not get to appear beside them either.
+            continue;
+          }
+          // Recorded, but never turned into notes — the recording is still
+          // sitting there waiting. The shared notes fill exactly that gap.
+          await db.update(
+            'recordings',
+            {
+              'title': row['title'] as String? ?? 'Lecture',
+              'notes_markdown': notes,
+              'notes_updated_at': now,
+              'updated_at': now,
+              'from_note_id': postId,
+              'from_author': author,
+            },
+            where: 'id = ?',
+            whereArgs: [mine.first['id']],
+          );
+          count++;
+          names.add(author);
+          continue;
+        }
+      }
+
       await db.insert('recordings', {
         'id': _uuid.v4(),
         'subject_id': localId,
