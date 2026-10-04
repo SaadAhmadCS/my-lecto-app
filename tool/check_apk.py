@@ -19,6 +19,19 @@ EXPECT = [
     'Daily study time',      # the study plan
     'Send it to your AI',    # the flow the whole app is built around
     'Split every',           # settings
+    'Study on a laptop',     # the hand-off to a browser
+    'lecto-handoff-v1',      # and the crypto behind it, which is easy to
+    'put_handoff',           # tree-shake away by breaking one reference
+]
+
+# Configuration that is injected with --dart-define-from-file, not compiled in
+# from source. Building with a plain `flutter build apk` leaves every one of
+# these empty, and the result looks and launches completely normally while
+# being unable to reach Supabase, check for updates or report a crash. The
+# privacy screen is the only place it shows, and it reads like a feature.
+EXPECT_CONFIG = [
+    'rzytnobxjfrrpudjwqgw',  # the Supabase project
+    'version.json',          # the update manifest
 ]
 # Permissions that must NOT be there: Play Protect blocks a sideloaded app
 # carrying either, and a classmate simply cannot install it.
@@ -48,6 +61,12 @@ def main(path):
         there = s.encode() in blob
         ok &= there
         print(f"  {'found  ' if there else 'MISSING'}  {s}")
+
+    for s in EXPECT_CONFIG:
+        there = s.encode() in blob
+        ok &= there
+        note = '' if there else '   <- built without --dart-define-from-file?'
+        print(f"  {'found  ' if there else 'MISSING'}  {s}{note}")
 
     manifest = z.read('AndroidManifest.xml')
     for p in FORBIDDEN_PERMS:
