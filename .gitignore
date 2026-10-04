@@ -73,3 +73,8 @@ supabase/push_config.local.sql
 # Supabase CLI scratch state: which project this machine is linked to, and
 # which server versions it last saw. Local, not project configuration.
 supabase/.temp/
+
+# One-off seed files. seed_bcs6a.sql carries the actual text of a class's
+# lecture notes -- real notes, for real students -- and nothing like that
+# belongs in a repository, least of all one that has been public.
+supabase/seed_*.sql

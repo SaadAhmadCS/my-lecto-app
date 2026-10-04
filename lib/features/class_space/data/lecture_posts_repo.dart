@@ -139,19 +139,34 @@ class LecturePostsRepo {
       throw const ClassError('Could not reach the server. Check your signal.');
     }
     try {
+      // A subject can be taught twice in one day -- Linear Algebra at 08:30
+      // and again at 13:30 -- and the database used to allow one lecture per
+      // subject per date, so whoever recorded the afternoon class was told it
+      // had already been posted. The server works out which of the day's
+      // classes this is from the timetable and what is already there.
+      final sitting = await client.rpc(
+        'next_sitting',
+        params: {
+          'p_subject': subjectId,
+          'p_date': _day(lectureDate),
+        },
+      );
+
       await client.from('lecture_posts').upsert({
         'subject_id': subjectId,
         'lecture_date': _day(lectureDate),
+        'sitting': sitting is int ? sitting : 1,
         'author_id': me,
         'author_name': await ClassServer.myName(),
         'title': title.trim(),
         'notes_markdown': notesMarkdown,
         'has_transcript': hasTranscript,
         if (minutes != null) 'minutes': minutes,
-      }, onConflict: 'subject_id,lecture_date');
+      }, onConflict: 'subject_id,lecture_date,sitting');
     } catch (e) {
       // The one conflict worth a sentence of its own: somebody else got there
-      // first, and the row is theirs, so the update is refused.
+      // first, and the row is theirs, so the update is refused. With more than
+      // one sitting this now means every class of that day is taken.
       throw const ClassError(
         'Somebody in your class has already posted this lecture.',
       );

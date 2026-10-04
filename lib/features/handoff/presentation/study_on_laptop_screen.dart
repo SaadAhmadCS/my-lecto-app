@@ -133,7 +133,7 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
     ),
     _Step(
       n: 2,
-      text: 'On the laptop, open my-lecto.netlify.app/study and type the '
+      text: 'On the laptop, open my-lecto.pages.dev/study and type the '
           'code your phone shows you.',
     ),
     _Step(
@@ -232,7 +232,7 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
         title: dead ? 'That code has expired' : 'Type this on your laptop',
         subtitle: dead
             ? 'The copy has deleted itself. Send again to get a new code.'
-            : 'my-lecto.netlify.app/study',
+            : 'my-lecto.pages.dev/study',
       ),
       const SizedBox(height: 20),
 
