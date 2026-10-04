@@ -33,9 +33,7 @@ import '../../../class_space/data/class_models.dart';
 import '../../../class_space/data/class_server.dart';
 import '../../../class_space/data/enrolment_store.dart';
 import '../../../../core/update/update_prompt.dart';
-
-/// The app's version, shown in Settings and attached to feedback.
-const String appVersion = '1.2.1';
+import '../../../../core/config/app_version.dart';
 
 /// What a settings row showed last time, held for the life of the app.
 ///
@@ -932,8 +930,9 @@ class _SendFeedbackTile extends StatelessWidget {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
+      await AppVersion.load();
       await FeedbackService.send(
-        appVersion: appVersion,
+        appVersion: AppVersion.full,
         recordingCount: await feed.total(),
         awaitingCount: await feed.awaitingCount(),
       );
@@ -1072,11 +1071,19 @@ class _VersionTile extends StatefulWidget {
 class _VersionTileState extends State<_VersionTile> {
   AppUpdate? _update;
   bool _checking = false;
+  String _version = AppVersion.name;
 
   @override
   void initState() {
     super.initState();
+    _readVersion();
     _look(force: false);
+  }
+
+  Future<void> _readVersion() async {
+    final name = await AppVersion.load();
+    if (!mounted || name == _version) return;
+    setState(() => _version = name);
   }
 
   Future<void> _look({required bool force}) async {
@@ -1101,8 +1108,8 @@ class _VersionTileState extends State<_VersionTile> {
       subtitle: _checking
           ? 'Checking…'
           : update == null
-          ? '$appVersion · up to date'
-          : 'You have $appVersion · tap to get it'
+          ? '$_version · up to date'
+          : 'You have $_version · tap to get it'
                 '${update.size.isEmpty ? '' : ' · ${update.size}'}',
       onTap: () async {
         Feel.select();
