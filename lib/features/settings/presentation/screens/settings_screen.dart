@@ -950,7 +950,7 @@ class _SendFeedbackTile extends StatelessWidget {
       icon: Icons.chat_bubble_rounded,
       color: AppColors.primary,
       title: 'Send feedback',
-      subtitle: 'Tell me what broke or what is missing',
+      subtitle: 'Email me what broke or what is missing',
       onTap: () => _send(context),
     );
   }
