@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../../core/errors/error_messages.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
 import '../../../../shared/widgets/page_title.dart';
@@ -30,6 +31,10 @@ class _FreeSpaceScreenState extends State<FreeSpaceScreen> {
   bool _loading = true;
   String? _busy;
 
+  /// Why the list could not be read. A spinner that never ends was all a
+  /// student saw before.
+  String? _error;
+
   @override
   void initState() {
     super.initState();
@@ -37,14 +42,43 @@ class _FreeSpaceScreenState extends State<FreeSpaceScreen> {
   }
 
   Future<void> _load() async {
-    final lectures = await _service.freeable();
-    final needed = await _service.stillNeeded();
-    if (!mounted) return;
-    setState(() {
-      _lectures = lectures;
-      _needed = needed;
-      _loading = false;
-    });
+    try {
+      final lectures = await _service.freeable();
+      final needed = await _service.stillNeeded();
+      if (!mounted) return;
+      setState(() {
+        _lectures = lectures;
+        _needed = needed;
+        _loading = false;
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = ErrorMessages.from(e, action: 'see what can be freed');
+      });
+    }
+  }
+
+  /// Runs one clean-up, and whatever happens, lets go of the spinner.
+  Future<T?> _freeing<T>(String busy, Future<T> Function() work) async {
+    setState(() => _busy = busy);
+    try {
+      return await work();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(ErrorMessages.from(e, action: 'free the space')),
+          ),
+        );
+      }
+      return null;
+    } finally {
+      await _load();
+      if (mounted) setState(() => _busy = null);
+    }
   }
 
   int get _total => _lectures.fold(0, (sum, l) => sum + l.bytes);
@@ -61,12 +95,9 @@ class _FreeSpaceScreenState extends State<FreeSpaceScreen> {
     );
     if (sure != true) return;
 
-    setState(() => _busy = lecture.id);
-    final freed = await _service.free(lecture.id);
+    final freed = await _freeing(lecture.id, () => _service.free(lecture.id));
+    if (freed == null || !mounted) return;
     Feel.done();
-    await _load();
-    if (!mounted) return;
-    setState(() => _busy = null);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('${AudioCleanupService.size(freed)} freed')),
     );
@@ -83,12 +114,9 @@ class _FreeSpaceScreenState extends State<FreeSpaceScreen> {
     );
     if (sure != true) return;
 
-    setState(() => _busy = 'all');
-    final done = await _service.freeOlderThan();
+    final done = await _freeing('all', _service.freeOlderThan);
+    if (done == null || !mounted) return;
     Feel.done();
-    await _load();
-    if (!mounted) return;
-    setState(() => _busy = null);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -124,6 +152,26 @@ class _FreeSpaceScreenState extends State<FreeSpaceScreen> {
     appBar: AppBar(title: const Text('Free up space')),
     body: _loading
         ? const Center(child: CircularProgressIndicator())
+        : _error != null
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(32),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_error!, textAlign: TextAlign.center),
+                  const SizedBox(height: 16),
+                  OutlinedButton(
+                    onPressed: () {
+                      setState(() => _loading = true);
+                      _load();
+                    },
+                    child: const Text('Try again'),
+                  ),
+                ],
+              ),
+            ),
+          )
         : RefreshIndicator(
             onRefresh: _load,
             child: ListView(

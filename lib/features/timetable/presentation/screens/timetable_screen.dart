@@ -7,6 +7,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../../../../core/routes/app_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
+import '../../../../core/utils/local_changes.dart';
 import '../../data/class_slot.dart';
 import '../../data/timetable_dao.dart';
 import '../../services/class_reminder_service.dart';
@@ -24,12 +25,15 @@ class TimetableScreen extends StatefulWidget {
 }
 
 class _TimetableScreenState extends State<TimetableScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, ReloadsOnChange {
   late final TimetableDao _timetable = context.read<TimetableDao>();
   late final ClassReminderService _reminders = context
       .read<ClassReminderService>();
 
   List<ClassSlot> _slots = const [];
+
+  /// Classes their class has that they said they do not go to.
+  List<ClassSlot> _hidden = const [];
   int _day = DateTime.now().weekday;
   bool _remindersOn = true;
   bool _exact = true;
@@ -57,15 +61,20 @@ class _TimetableScreenState extends State<TimetableScreen>
     }
   }
 
+  @override
+  Future<void> reload() => _load();
+
   Future<void> _load({bool reschedule = false}) async {
     if (reschedule) await _reminders.reschedule();
     final slots = await _timetable.list();
+    final hidden = await _timetable.hidden();
     final on = await _reminders.isEnabled();
     final exact = await _reminders.canBeExact();
     final notify = await _reminders.canNotify();
     if (!mounted) return;
     setState(() {
       _slots = slots;
+      _hidden = hidden;
       _remindersOn = on;
       _exact = exact;
       _canNotify = notify;
@@ -112,8 +121,8 @@ class _TimetableScreenState extends State<TimetableScreen>
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          'Imported $imported class${imported == 1 ? '' : 'es'}. '
-          'Reminders are set.',
+          'Imported $imported class${imported == 1 ? '' : 'es'}.'
+          '${_remindersOn && _canNotify ? ' Reminders are set.' : ''}',
         ),
       ),
     );
@@ -122,6 +131,13 @@ class _TimetableScreenState extends State<TimetableScreen>
   Future<void> _toggleReminders(bool on) async {
     setState(() => _remindersOn = on);
     await _reminders.setEnabled(on);
+  }
+
+  Future<void> _unhide(ClassSlot slot) async {
+    Feel.select();
+    await _timetable.unhide(slot.id);
+    if (mounted) setState(() => _day = slot.weekday);
+    await _load(reschedule: true);
   }
 
   Future<void> _toggleSlot(ClassSlot slot) async {
@@ -233,8 +249,75 @@ class _TimetableScreenState extends State<TimetableScreen>
                         onToggleRemind: () => _toggleSlot(slot),
                       ),
                     ),
+                if (_hidden.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  _HiddenClasses(slots: _hidden, onShow: _unhide),
+                ],
               ],
             ),
+    );
+  }
+}
+
+/// What they took off the timetable, and the way to put it back.
+///
+/// Without this a tap in the wrong place is a class that quietly never
+/// reminds them again.
+class _HiddenClasses extends StatelessWidget {
+  const _HiddenClasses({required this.slots, required this.onShow});
+
+  final List<ClassSlot> slots;
+  final ValueChanged<ClassSlot> onShow;
+
+  @override
+  Widget build(BuildContext context) {
+    final localizations = MaterialLocalizations.of(context);
+    final use24 = MediaQuery.alwaysUse24HourFormatOf(context);
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Classes you do not go to',
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w800,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          for (final slot in slots)
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${slot.displayName} · '
+                    '${ClassSlot.weekdayShort[slot.weekday - 1]} '
+                    '${localizations.formatTimeOfDay(slot.start, alwaysUse24HourFormat: use24)}',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => onShow(slot),
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppColors.primary,
+                    textStyle: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                  child: const Text('Put back'),
+                ),
+              ],
+            ),
+        ],
+      ),
     );
   }
 }

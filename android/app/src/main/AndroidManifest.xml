@@ -2,7 +2,9 @@
 
     <!-- Recording & media permissions -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- No CAMERA permission: photos of the board are taken by the phone's own
+         camera app, which needs none. Declaring it would make every photo ask
+         for a permission first. -->
 
     <!-- Foreground service for background recording -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -20,13 +22,16 @@
     <application
         android:label="My Lecto"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules">
 
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:taskAffinity=""
+            android:screenOrientation="userPortrait"
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
@@ -41,12 +46,19 @@
             </intent-filter>
         </activity>
 
-        <!-- Foreground service for recording in background -->
+        <!-- Keeps a recording going with the screen off or the app closed. -->
         <service
-            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
+            android:name=".RecordingService"
             android:foregroundServiceType="microphone"
-            android:exported="false">
-        </service>
+            android:exported="false" />
+
+        <!-- Class notices sent from the server, in the status bar. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_stat_lecto" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/ic_launcher_background" />
 
         <!-- Scheduled class reminders, and restoring them after a reboot -->
         <receiver

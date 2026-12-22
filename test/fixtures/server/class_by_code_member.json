@@ -1,0 +1,25 @@
+{
+  "id": "31e84632-c321-44d1-97d9-458b426bfa21",
+  "name": "BCS-7A",
+  "member": true,
+  "subjects": [
+    {
+      "id": "cabda46c-c348-4580-821f-3fa9070ba440",
+      "name": "Compilers",
+      "color": "#f16743",
+      "is_lab": false,
+      "status": null,
+      "teacher": null
+    },
+    {
+      "id": "c04eda0a-0ae4-4914-806e-f2e4a11f26f7",
+      "name": "Machine Learning",
+      "color": "#16528e",
+      "is_lab": false,
+      "status": null,
+      "teacher": null
+    }
+  ],
+  "department": "CS",
+  "university": "Test Uni"
+}

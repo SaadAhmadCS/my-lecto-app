@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and later.
+
+     Backing up to the student's Google account: notes, subjects, timetable,
+     tasks and settings, so a new or reset phone gets them back. Not the audio:
+     a few lectures are past Android's 25 MB limit, and going past it means
+     nothing is backed up at all. Only on phones that can encrypt the backup
+     end to end, which is any phone with a screen lock.
+
+     Moving to a new phone by cable or Wi-Fi takes everything, audio included:
+     there is no size limit there. -->
+<data-extraction-rules>
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <exclude domain="root" path="app_flutter/recordings/" />
+    </cloud-backup>
+    <device-transfer />
+</data-extraction-rules>

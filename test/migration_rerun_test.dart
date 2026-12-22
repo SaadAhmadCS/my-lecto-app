@@ -57,15 +57,17 @@ void main() {
   tearDown(() => db.close());
 
   test('running every step twice changes nothing and throws nothing', () async {
-    await RecordingDatabase.upgrade(db, 1, 13);
-    await RecordingDatabase.upgrade(db, 1, 13);
+    await RecordingDatabase.upgrade(db, 1, RecordingDatabase.version);
+    await RecordingDatabase.upgrade(db, 1, RecordingDatabase.version);
 
     expect(await columns('subjects'), contains('class_subject_id'));
     expect(await columns('timetable_slots'), contains('class_subject_id'));
     expect(
       await columns('recordings'),
-      containsAll(['from_note_id', 'studied_at']),
+      containsAll(['from_note_id', 'studied_at', 'notes_mine']),
     );
+    expect(await columns('timetable_slots'), contains('hidden'));
+    expect(await columns('subjects'), containsAll(['ended_as', 'ended_at']));
   });
 
   test('a step replayed after it already applied does not throw', () async {
@@ -78,16 +80,16 @@ void main() {
         start_minute INTEGER NOT NULL DEFAULT 0,
         end_minute INTEGER NOT NULL DEFAULT 0)
     ''');
-    await RecordingDatabase.upgrade(db, 12, 13);
-    await RecordingDatabase.upgrade(db, 12, 13);
+    await RecordingDatabase.upgrade(db, 12, RecordingDatabase.version);
+    await RecordingDatabase.upgrade(db, 12, RecordingDatabase.version);
 
     expect(await columns('subjects'), contains('class_subject_id'));
     expect((await db.query('recordings')).single['title'], 'Wednesday');
   });
 
   test('the lectures survive it', () async {
-    await RecordingDatabase.upgrade(db, 1, 13);
-    await RecordingDatabase.upgrade(db, 1, 13);
+    await RecordingDatabase.upgrade(db, 1, RecordingDatabase.version);
+    await RecordingDatabase.upgrade(db, 1, RecordingDatabase.version);
 
     expect((await db.query('recordings')).single['title'], 'Wednesday');
     expect(

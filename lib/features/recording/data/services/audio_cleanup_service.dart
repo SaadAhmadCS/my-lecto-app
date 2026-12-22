@@ -139,13 +139,23 @@ class AudioCleanupService {
       }
     }
 
-    // The folder itself, so an empty directory per lecture does not pile up.
+    // Any audio the list did not know about, such as a copy half made when
+    // the app was closed. The photos of the board stay: they are part of the
+    // notes, and small. The folder goes only once nothing is left in it.
     try {
       final docs = await getApplicationDocumentsDirectory();
       final dir = Directory('${docs.path}/recordings/$recordingId');
-      if (await dir.exists()) await dir.delete(recursive: true);
+      if (await dir.exists()) {
+        for (final file in (await dir.list().toList()).whereType<File>()) {
+          final name = file.uri.pathSegments.last;
+          if (!name.startsWith('chunk_')) continue;
+          freed += await file.length();
+          await file.delete();
+        }
+        if (await dir.list().isEmpty) await dir.delete();
+      }
     } catch (e) {
-      debugPrint('AudioCleanup: could not remove the folder ($e)');
+      debugPrint('AudioCleanup: could not tidy the folder ($e)');
     }
 
     await db.delete(

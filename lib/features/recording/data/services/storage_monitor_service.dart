@@ -1,96 +1,87 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
-/// Storage monitoring service for Lecto.
-///
-/// Tracks available device storage and provides:
-/// - Real-time storage status events
-/// - Dynamic chunk duration calculation when storage is low
-/// - Estimated remaining recording time based on bitrate
+import '../../../../core/constants/app_constants.dart';
+
+/// How much room the phone has left for recording.
 class StorageMonitorService {
-  /// Thresholds in megabytes
-  static const int warningThresholdMB = 500;
-  static const int criticalThresholdMB = 100;
+  StorageMonitorService({Future<int?> Function()? freeBytes})
+    : _freeBytes = freeBytes ?? _askPhone;
+
+  final Future<int?> Function() _freeBytes;
+
+  /// A recording stops below this, keeping room to finish its last part and
+  /// write it down.
   static const int fullThresholdMB = 20;
 
-  /// Average audio file size: ~1MB per minute at 128kbps AAC
-  static const double mbPerMinute = 1.0;
+  /// What a minute of lecture takes, worked out from how it is recorded, with
+  /// a little over for photos of the board.
+  static const double mbPerMinute =
+      AppConstants.audioBitRate / 8 * 60 / (1024 * 1024) * 1.1;
+
+  /// Below this many minutes of room it is worth telling somebody.
+  static const int lowMinutes = 180;
+
+  static const _channel = MethodChannel('com.lecto.lecto/audio');
 
   Timer? _pollingTimer;
   final _statusController = StreamController<StorageStatus>.broadcast();
 
-  /// Stream of storage status updates.
+  /// Readings while a recording is on screen.
   Stream<StorageStatus> get statusStream => _statusController.stream;
 
-  /// Start periodic storage monitoring.
   void startMonitoring({Duration interval = const Duration(seconds: 30)}) {
     _pollingTimer?.cancel();
-    _pollingTimer = Timer.periodic(interval, (_) async {
-      final status = await checkStorage();
-      _statusController.add(status);
-    });
-
-    // Emit initial status immediately
-    checkStorage().then(_statusController.add);
+    _pollingTimer = Timer.periodic(interval, (_) => _report());
+    _report();
   }
 
-  /// Stop monitoring.
   void stopMonitoring() {
     _pollingTimer?.cancel();
     _pollingTimer = null;
   }
 
-  /// Check current storage status.
-  Future<StorageStatus> checkStorage() async {
-    try {
-      final dir = await getApplicationDocumentsDirectory();
-      final stat = await _getStorageInfo(dir.path);
-      final freeMB = stat ~/ (1024 * 1024);
-
-      StorageLevel level;
-      if (freeMB <= fullThresholdMB) {
-        level = StorageLevel.full;
-      } else if (freeMB <= criticalThresholdMB) {
-        level = StorageLevel.critical;
-      } else if (freeMB <= warningThresholdMB) {
-        level = StorageLevel.warning;
-      } else {
-        level = StorageLevel.normal;
-      }
-
-      return StorageStatus(
-        availableMB: freeMB,
-        level: level,
-        estimatedMinutesRemaining: (freeMB * 0.8 / mbPerMinute)
-            .floor(), // 80% safety margin
-      );
-    } catch (e) {
-      return const StorageStatus(
-        availableMB: -1,
-        level: StorageLevel.unknown,
-        estimatedMinutesRemaining: -1,
-      );
-    }
+  Future<void> _report() async {
+    final status = await checkStorage();
+    if (!_statusController.isClosed) _statusController.add(status);
   }
 
-  /// Calculate a safe chunk duration based on remaining storage.
-  ///
-  /// When storage is low, we shorten chunks so we don't run out
-  /// mid-chunk. Always reserves 20MB as emergency buffer.
-  int calculateSafeChunkDuration({
-    required int availableMB,
-    int defaultChunkMinutes = 15,
-    int minChunkMinutes = 3,
-  }) {
-    final usableMB = (availableMB - fullThresholdMB).clamp(0, availableMB);
-    final maxMinutes = (usableMB * 0.7 / mbPerMinute).floor();
+  Future<StorageStatus> checkStorage() async {
+    int? bytes;
+    try {
+      bytes = await _freeBytes();
+    } catch (e) {
+      debugPrint('StorageMonitor: could not read free space: $e');
+    }
+    return StorageStatus.of(bytes);
+  }
 
-    if (maxMinutes <= 0) return 0; // No space at all
-    if (maxMinutes < minChunkMinutes) return minChunkMinutes;
-    if (maxMinutes < defaultChunkMinutes) return maxMinutes;
-    return defaultChunkMinutes;
+  /// Android says, and the `df` command answers if it cannot. Null when
+  /// neither does: then nobody knows, and a lecture is never refused for it.
+  static Future<int?> _askPhone() async {
+    try {
+      final bytes = await _channel
+          .invokeMethod<int>('freeBytes')
+          .timeout(const Duration(seconds: 5));
+      if (bytes != null) return bytes;
+    } catch (_) {
+      // Not this platform, or an older build: try df.
+    }
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final df = await Process.run('df', ['-k', dir.path]);
+      if (df.exitCode != 0) return null;
+      final lines = (df.stdout as String).trim().split('\n');
+      final columns = lines.last.trim().split(RegExp(r'\s+'));
+      final kb = columns.length >= 4 ? int.tryParse(columns[3]) : null;
+      return kb == null ? null : kb * 1024;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Get the path where recordings are stored.
@@ -103,79 +94,64 @@ class StorageMonitorService {
     return recordingsDir.path;
   }
 
-  /// Get total size of all local recordings in MB.
-  Future<int> getLocalRecordingsSizeMB() async {
-    try {
-      final dirPath = await getRecordingsDirectory();
-      final dir = Directory(dirPath);
-      if (!await dir.exists()) return 0;
-
-      int totalBytes = 0;
-      await for (final entity in dir.list(recursive: true)) {
-        if (entity is File) {
-          totalBytes += await entity.length();
-        }
-      }
-      return totalBytes ~/ (1024 * 1024);
-    } catch (e) {
-      return 0;
-    }
-  }
-
-  /// Get available free space for the given path.
-  Future<int> _getStorageInfo(String path) async {
-    try {
-      final stat = await FileStat.stat(path);
-      // On Android, we can use the disk space from the file system
-      // For a more accurate reading, we check the partition
-      if (Platform.isAndroid) {
-        final statFs = await Process.run('df', ['-k', path]);
-        if (statFs.exitCode == 0) {
-          final lines = (statFs.stdout as String).split('\n');
-          if (lines.length >= 2) {
-            final parts = lines[1].split(RegExp(r'\s+'));
-            if (parts.length >= 4) {
-              // Available space in KB → convert to bytes
-              final availableKB = int.tryParse(parts[3]);
-              if (availableKB != null) {
-                return availableKB * 1024;
-              }
-            }
-          }
-        }
-      }
-      // Fallback: return a large number (assume plenty of space)
-      return stat.size > 0 ? stat.size : 2 * 1024 * 1024 * 1024;
-    } catch (e) {
-      return 2 * 1024 * 1024 * 1024; // Default 2GB
-    }
-  }
-
   void dispose() {
     stopMonitoring();
     _statusController.close();
   }
 }
 
-/// Current storage status.
+/// The room left, and what it means for recording.
 class StorageStatus {
-  final int availableMB;
-  final StorageLevel level;
-  final int estimatedMinutesRemaining;
-
   const StorageStatus({
     required this.availableMB,
     required this.level,
     required this.estimatedMinutesRemaining,
   });
 
+  /// From the free space Android reported, or null when it could not say.
+  factory StorageStatus.of(int? freeBytes) {
+    if (freeBytes == null || freeBytes < 0) {
+      return const StorageStatus(
+        availableMB: -1,
+        level: StorageLevel.unknown,
+        estimatedMinutesRemaining: -1,
+      );
+    }
+    final mb = freeBytes ~/ (1024 * 1024);
+    final minutes =
+        ((mb - StorageMonitorService.fullThresholdMB) /
+                StorageMonitorService.mbPerMinute)
+            .floor()
+            .clamp(0, 1 << 30);
+    final level = mb <= StorageMonitorService.fullThresholdMB
+        ? StorageLevel.full
+        : minutes < 30
+        ? StorageLevel.critical
+        : minutes < StorageMonitorService.lowMinutes
+        ? StorageLevel.warning
+        : StorageLevel.normal;
+    return StorageStatus(
+      availableMB: mb,
+      level: level,
+      estimatedMinutesRemaining: minutes,
+    );
+  }
+
+  final int availableMB;
+  final StorageLevel level;
+
+  /// Minutes of lecture that still fit, or -1 when nobody knows.
+  final int estimatedMinutesRemaining;
+
   bool get isLow =>
       level == StorageLevel.warning ||
       level == StorageLevel.critical ||
       level == StorageLevel.full;
 
+  /// Even a few minutes are worth recording. Not knowing is no reason to
+  /// refuse a lecture either.
   bool get canRecord =>
-      level != StorageLevel.full && level != StorageLevel.unknown;
+      level == StorageLevel.unknown || estimatedMinutesRemaining >= 5;
 
   String get displayText {
     if (availableMB < 0) return 'Unknown';
@@ -184,13 +160,16 @@ class StorageStatus {
     }
     return '$availableMB MB free';
   }
+
+  /// "Room for 1 h 20 min more", when that is worth saying.
+  String? get roomLeft {
+    if (!isLow || estimatedMinutesRemaining < 0) return null;
+    final m = estimatedMinutesRemaining;
+    final time = m >= 60
+        ? '${m ~/ 60} h${m % 60 == 0 ? '' : ' ${m % 60} min'}'
+        : '$m min';
+    return 'Room for about $time more';
+  }
 }
 
-/// Storage level classification.
-enum StorageLevel {
-  normal, // > 500MB
-  warning, // 100-500MB
-  critical, // 20-100MB
-  full, // < 20MB
-  unknown, // Could not determine
-}
+enum StorageLevel { normal, warning, critical, full, unknown }

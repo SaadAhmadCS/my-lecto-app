@@ -30,12 +30,11 @@ import '../../../../core/telemetry/crash_reporting.dart';
 import '../../../../core/telemetry/data_consent.dart';
 import '../../../../core/update/update_checker.dart';
 import '../../../class_space/data/class_models.dart';
+import '../../../class_space/data/class_offers.dart';
 import '../../../class_space/data/class_server.dart';
 import '../../../class_space/data/enrolment_store.dart';
 import '../../../../core/update/update_prompt.dart';
-
-/// The app's version, shown in Settings and attached to feedback.
-const String appVersion = '1.2.1';
+import '../../../../core/config/app_version.dart';
 
 /// What a settings row showed last time, held for the life of the app.
 ///
@@ -86,17 +85,18 @@ class SettingsScreen extends StatelessWidget {
                 _SettingsTile(
                   icon: Icons.timer_rounded,
                   color: AppColors.primary,
-                  title: 'Split every',
+                  title: 'Saved as it records',
                   subtitle:
-                      '${AppConstants.defaultChunkDurationMinutes} minutes · '
-                      'limits what a crash can cost',
+                      'If the phone dies, only the last second is lost. '
+                      'Long lectures are kept in '
+                      '${AppConstants.defaultChunkDurationMinutes}-minute parts',
                 ),
                 _SettingsTile(
                   icon: Icons.graphic_eq_rounded,
                   color: AppColors.inkSky,
                   title: 'Audio quality',
                   subtitle:
-                      'Voice · HE-AAC '
+                      'Voice · AAC '
                       '${AppConstants.audioBitRate ~/ 1000}kbps mono, about '
                       '${(AppConstants.audioBitRate / 8 * 3600 / 1000000).round()}MB an hour',
                 ),
@@ -115,7 +115,7 @@ class SettingsScreen extends StatelessWidget {
             ),
             _buildSection(
               title: 'Study time',
-              children: const [_StudyTimeTile()],
+              children: const [_StudyTimeTile(), _LaptopTile()],
             ),
             _buildSection(
               title: 'Privacy & data',
@@ -479,16 +479,6 @@ class _TranscriptionLanguageTileState
   }
 }
 
-/// Frees the merged copies made when sharing a lecture.
-///
-/// Merging a long lecture writes a second copy of its audio, so this can grow
-/// to a real size. The copies are rebuilt on the next share, so clearing them
-/// costs nothing but a moment.
-/// The way in to the WhatsApp class groups.
-///
-/// It reports how many flagged messages are waiting, because that is the only
-/// number on this screen that ever asks the student to do something.
-
 /// Joining a class, and what this phone is already in.
 class _JoinClassTile extends StatefulWidget {
   const _JoinClassTile();
@@ -523,13 +513,21 @@ class _JoinClassTileState extends State<_JoinClassTile> {
     if (_mine.isEmpty) {
       return 'Your timetable, deadlines and lecture notes, shared';
     }
+    final offered = ClassOffers.showing.length;
+    if (offered > 0) {
+      return '$offered new ${offered == 1 ? 'subject' : 'subjects'} to pick';
+    }
     final waiting = _mine.where((s) => s.isWaiting).length;
-    final inList = _mine.where((s) => s.isApproved).length;
+    // This semester's. Last semester's are filed away, and counting them
+    // would say "20 subjects" to somebody taking six.
+    final running = _mine.where((s) => s.isApproved && !s.isEnded);
+    final inList = running.length;
     if (inList == 0) {
+      if (waiting == 0) return 'A new semester · pick your subjects';
       return '$waiting ${waiting == 1 ? 'subject' : 'subjects'} waiting for '
           'your CR';
     }
-    final where = _mine.map((s) => s.className).toSet();
+    final where = running.map((s) => s.className).toSet();
     final name = where.length == 1 ? where.first : '${where.length} classes';
     return waiting == 0
         ? '$inList ${inList == 1 ? 'subject' : 'subjects'} in $name'
@@ -580,7 +578,9 @@ class _BecomeCrTileState extends State<_BecomeCrTile> {
     // forever.
     if (!await ClassServer.hasIdentity()) return;
     final status = await ClassServer.crStatus();
-    if (mounted) setState(() => _status = _lastStatus.remember(status));
+    // No answer is not "never asked". Whatever this said before still holds.
+    if (status == null || !mounted) return;
+    setState(() => _status = _lastStatus.remember(status));
   }
 
   @override
@@ -681,6 +681,24 @@ class _FreeSpaceTileState extends State<_FreeSpaceTile> {
       Feel.select();
       await context.push(AppRoutes.freeSpace);
       await _measure();
+    },
+  );
+}
+
+/// Reading your own notes on a laptop, for a lecture theatre where taking
+/// your phone out looks like not paying attention.
+class _LaptopTile extends StatelessWidget {
+  const _LaptopTile();
+
+  @override
+  Widget build(BuildContext context) => _SettingsTile(
+    icon: Icons.laptop_mac_rounded,
+    color: AppColors.inkSky,
+    title: 'Study on a laptop',
+    subtitle: 'Send your notes to a browser for half an hour',
+    onTap: () {
+      Feel.select();
+      context.push(AppRoutes.studyOnLaptop);
     },
   );
 }
@@ -914,8 +932,9 @@ class _SendFeedbackTile extends StatelessWidget {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
+      await AppVersion.load();
       await FeedbackService.send(
-        appVersion: appVersion,
+        appVersion: AppVersion.full,
         recordingCount: await feed.total(),
         awaitingCount: await feed.awaitingCount(),
       );
@@ -932,7 +951,7 @@ class _SendFeedbackTile extends StatelessWidget {
       icon: Icons.chat_bubble_rounded,
       color: AppColors.primary,
       title: 'Send feedback',
-      subtitle: 'Tell me what broke or what is missing',
+      subtitle: 'Email me what broke or what is missing',
       onTap: () => _send(context),
     );
   }
@@ -996,7 +1015,7 @@ class _PrivateByDesignTile extends StatelessWidget {
     color: AppColors.inkMint,
     title: 'Private by design',
     subtitle: AppConfig.canSend
-        ? 'No password, no email. Your lectures and notes never leave this phone'
+        ? 'No password, no email. Your recordings stay on this phone'
         : 'No account, no internet permission, nothing leaves this phone',
   );
 }
@@ -1054,11 +1073,19 @@ class _VersionTile extends StatefulWidget {
 class _VersionTileState extends State<_VersionTile> {
   AppUpdate? _update;
   bool _checking = false;
+  String _version = AppVersion.name;
 
   @override
   void initState() {
     super.initState();
+    _readVersion();
     _look(force: false);
+  }
+
+  Future<void> _readVersion() async {
+    final name = await AppVersion.load();
+    if (!mounted || name == _version) return;
+    setState(() => _version = name);
   }
 
   Future<void> _look({required bool force}) async {
@@ -1083,8 +1110,8 @@ class _VersionTileState extends State<_VersionTile> {
       subtitle: _checking
           ? 'Checking…'
           : update == null
-          ? '$appVersion · up to date'
-          : 'You have $appVersion · tap to get it'
+          ? '$_version · up to date'
+          : 'You have $_version · tap to get it'
                 '${update.size.isEmpty ? '' : ' · ${update.size}'}',
       onTap: () async {
         Feel.select();

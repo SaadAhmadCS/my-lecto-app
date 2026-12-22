@@ -21,6 +21,10 @@ class ClassSlot {
   /// Whether this class gets a "start recording" nudge.
   final bool remind;
 
+  /// Put here by the student's class rather than by the student. Its day, time
+  /// and room follow whatever the CR sets, so they cannot be changed here.
+  final bool fromClass;
+
   const ClassSlot({
     required this.id,
     required this.subjectId,
@@ -32,6 +36,7 @@ class ClassSlot {
     this.room,
     this.isLab = false,
     this.remind = true,
+    this.fromClass = false,
   });
 
   factory ClassSlot.fromRow(Map<String, Object?> row) => ClassSlot(
@@ -45,6 +50,7 @@ class ClassSlot {
     room: row['room'] as String?,
     isLab: (row['is_lab'] as int? ?? 0) == 1,
     remind: (row['remind'] as int? ?? 1) == 1,
+    fromClass: row['class_subject_id'] != null,
   );
 
   TimeOfDay get start =>

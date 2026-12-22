@@ -3,14 +3,19 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_lecto/features/recording/data/local/recording_dao.dart';
 import 'package:my_lecto/features/recording/data/services/recording_deletion_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// In-memory stand-in for the recordings/photos tables.
 class _FakeDao extends RecordingDao {
   final List<String> deleted = [];
   final Map<String, List<Map<String, dynamic>>> photos = {};
+  bool locked = false;
 
   @override
-  Future<void> deleteRecording(String id) async => deleted.add(id);
+  Future<void> deleteRecording(String id) async {
+    if (locked) throw StateError('database is locked');
+    deleted.add(id);
+  }
 
   @override
   Future<List<Map<String, dynamic>>> getPhotos(String recordingId) async =>
@@ -32,6 +37,7 @@ void main() {
   }
 
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
     root = await Directory.systemTemp.createTemp('lecto_delete_test');
     dao = _FakeDao();
     deleter = RecordingDeletionService(
@@ -83,5 +89,41 @@ void main() {
 
     expect(await mine.exists(), isFalse);
     expect(await theirs.exists(), isTrue);
+  });
+
+  test('nothing of a deleted lecture is left to be found again', () async {
+    // Recovery adopts audio that no lecture in the list is for. A delete
+    // that stopped half way must not hand it a lecture to bring back.
+    await writeChunk('rec-1', 0);
+
+    await deleter.delete('rec-1');
+
+    final left = await root.list(recursive: true).toList();
+    expect(left.whereType<File>(), isEmpty);
+  });
+
+  test('if the list cannot be changed, the audio is put back', () async {
+    final chunk = await writeChunk('rec-1', 0);
+    dao.locked = true;
+
+    await expectLater(deleter.delete('rec-1'), throwsStateError);
+
+    expect(await chunk.exists(), isTrue);
+  });
+
+  test('the lecture being recorded cannot be deleted', () async {
+    final chunk = await writeChunk('rec-1', 0);
+    final busy = RecordingDeletionService(
+      dao: dao,
+      recordingDir: (id) async => dirFor(id),
+      isRecording: (id) => id == 'rec-1',
+    );
+
+    await expectLater(
+      busy.delete('rec-1'),
+      throwsA(isA<StillRecordingException>()),
+    );
+    expect(await chunk.exists(), isTrue);
+    expect(dao.deleted, isEmpty);
   });
 }

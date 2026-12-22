@@ -2,13 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
+import '../../../../core/utils/calendar_days.dart';
 import '../../data/home_digest.dart';
 
-/// One task, as in the design: a cream card, a tick, the subject's dot and
-/// how long is left.
-///
-/// Tapping the row opens the lecture it came from; tapping the circle ticks
-/// the task when [onToggle] is given.
 /// Just the first name.
 ///
 /// The row has one line for the course and the person, and a course name like
@@ -21,6 +17,11 @@ String _firstName(String full) {
   return space == -1 ? trimmed : trimmed.substring(0, space);
 }
 
+/// One task, as in the design: a cream card, a tick, the subject's dot and
+/// how long is left.
+///
+/// Tapping the row shows the whole of it; tapping the circle ticks the task
+/// when [onToggle] is given.
 class HomeTaskRow extends StatelessWidget {
   final HomeTask task;
   final VoidCallback onTap;
@@ -83,23 +84,27 @@ class HomeTaskRow extends StatelessWidget {
                         children: [
                           // Graded work wears a tag, so it reads apart from
                           // reading and practice at a glance.
-                          if (task.isAssignment) ...[
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 1,
-                              ),
-                              decoration: BoxDecoration(
-                                color: AppColors.tintPink,
-                                borderRadius: BorderRadius.circular(5),
-                              ),
-                              child: const Text(
-                                'ASSIGNMENT',
-                                style: TextStyle(
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 0.6,
-                                  color: Color(0xFF97245C),
+                          if (task.isAssignment || task.isQuiz) ...[
+                            Flexible(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AppColors.tintPink,
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(
+                                  task.label.toUpperCase(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 0.6,
+                                    color: Color(0xFF97245C),
+                                  ),
                                 ),
                               ),
                             ),
@@ -156,13 +161,7 @@ class HomeTaskRow extends StatelessWidget {
     final due = task.dueAt;
     if (due == null) return null;
 
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final days = DateTime(
-      due.year,
-      due.month,
-      due.day,
-    ).difference(today).inDays;
+    final days = daysFromToday(due);
 
     final (label, background, ink) = switch (days) {
       < 0 => ('Overdue', AppColors.errorBg, AppColors.error),

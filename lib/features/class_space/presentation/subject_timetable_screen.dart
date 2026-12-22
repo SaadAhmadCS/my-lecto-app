@@ -6,6 +6,7 @@ import '../../../shared/widgets/page_title.dart';
 import '../data/class_admin_repo.dart';
 import '../data/class_models.dart';
 import '../data/class_server.dart';
+import 'class_message.dart';
 
 /// When and where this subject meets.
 ///
@@ -17,14 +18,14 @@ import '../data/class_server.dart';
 class SubjectTimetableScreen extends StatefulWidget {
   const SubjectTimetableScreen({
     super.key,
-    required this.subjectId,
-    required this.subjectName,
-    required this.slots,
+    required this.subject,
+    this.others = const [],
   });
 
-  final String subjectId;
-  final String subjectName;
-  final List<ClassSlot> slots;
+  final ManagedSubject subject;
+
+  /// The class's other subjects, to say when two of them want the same hour.
+  final List<ManagedSubject> others;
 
   @override
   State<SubjectTimetableScreen> createState() => _SubjectTimetableScreenState();
@@ -32,39 +33,60 @@ class SubjectTimetableScreen extends StatefulWidget {
 
 class _SubjectTimetableScreenState extends State<SubjectTimetableScreen> {
   static const _repo = ClassAdminRepo();
-  static const _days = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
-  late List<ClassSlot> _slots = [...widget.slots];
+  late List<ClassSlot> _slots = [...widget.subject.slots];
   bool _saving = false;
   bool _dirty = false;
 
-  static String _time(int minutes) {
-    final h = minutes ~/ 60;
-    final m = minutes % 60;
-    final suffix = h < 12 ? 'am' : 'pm';
-    final hour = h % 12 == 0 ? 12 : h % 12;
-    return m == 0
-        ? '$hour$suffix'
-        : '$hour:${m.toString().padLeft(2, '0')}$suffix';
+  /// What else the class has at the same time, or null.
+  ///
+  /// Only said, never refused: half a section may take one course and half the
+  /// other. But far more often it is a typing mistake, and it reaches fifty
+  /// phones as two reminders for the same hour.
+  String? _clash(ClassSlot slot) {
+    for (final other in _slots) {
+      if (!identical(other, slot) && other.clashesWith(slot)) {
+        return 'Overlaps your other class at ${clockTime(other.startMinute)}';
+      }
+    }
+    for (final subject in widget.others) {
+      for (final other in subject.slots) {
+        if (other.clashesWith(slot)) {
+          return 'Same time as ${subject.name}, '
+              '${clockTime(other.startMinute)}';
+        }
+      }
+    }
+    return null;
   }
 
-  Future<void> _addSlot() async {
-    final added = await showModalBottomSheet<ClassSlot>(
+  /// Add a class, or change the one at [index].
+  Future<void> _editSlot([int? index]) async {
+    Feel.select();
+    final old = index == null ? null : _slots[index];
+    final slot = await showModalBottomSheet<ClassSlot>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       // Suggested from what is already there: a course that meets Monday at
       // half eight usually meets at half eight again, so the second entry is
       // a couple of taps rather than the same four.
-      builder: (_) => _SlotSheet(like: _slots.isEmpty ? null : _slots.last),
+      builder: (_) =>
+          _SlotSheet(like: old ?? _slots.lastOrNull, changing: old != null),
     );
-    if (added == null) return;
+    if (slot == null || !mounted) return;
     setState(() {
-      _slots = [..._slots, added]
-        ..sort((a, b) {
-          final day = a.weekday.compareTo(b.weekday);
-          return day != 0 ? day : a.startMinute.compareTo(b.startMinute);
-        });
+      _slots = [
+        for (final (i, s) in _slots.indexed)
+          if (i != index) s,
+      ];
+      final there = _slots.any(
+        (s) =>
+            s.weekday == slot.weekday &&
+            s.startMinute == slot.startMinute &&
+            s.endMinute == slot.endMinute,
+      );
+      if (!there) _slots = [..._slots, slot]..sort(slotOrder);
       _dirty = true;
     });
   }
@@ -82,15 +104,16 @@ class _SubjectTimetableScreenState extends State<SubjectTimetableScreen> {
     setState(() => _saving = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await _repo.setSlots(subjectId: widget.subjectId, slots: _slots);
+      await _repo.setSlots(subjectId: widget.subject.id, slots: _slots);
       Feel.done();
       if (!mounted) return;
+      setState(() => _dirty = false);
       messenger.showSnackBar(
         SnackBar(
           content: Text(
             _slots.isEmpty
                 ? 'Timetable cleared'
-                : 'Saved — everyone taking ${widget.subjectName} now has it',
+                : 'Saved. Everyone taking ${widget.subject.name} gets it',
           ),
         ),
       );
@@ -102,10 +125,31 @@ class _SubjectTimetableScreenState extends State<SubjectTimetableScreen> {
     }
   }
 
+  Future<void> _leave() async {
+    final sure = await askFirst(
+      context,
+      title: 'Leave without saving?',
+      body: 'The class keeps the timetable it had before.',
+      yes: 'Leave',
+      danger: true,
+    );
+    if (!sure || !mounted) return;
+    setState(() => _dirty = false);
+    Navigator.of(context).pop();
+  }
+
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_dirty,
+    onPopInvokedWithResult: (left, _) {
+      if (!left && !_saving) _leave();
+    },
+    child: _page(context),
+  );
+
+  Widget _page(BuildContext context) => Scaffold(
     backgroundColor: AppColors.background,
-    appBar: AppBar(title: Text(widget.subjectName)),
+    appBar: AppBar(title: Text(widget.subject.name)),
     floatingActionButton: _dirty
         ? FloatingActionButton.extended(
             onPressed: _saving ? null : _save,
@@ -171,72 +215,16 @@ class _SubjectTimetableScreenState extends State<SubjectTimetableScreen> {
           )
         else
           for (final (i, slot) in _slots.indexed)
-            Container(
-              margin: const EdgeInsets.only(bottom: 9),
-              padding: const EdgeInsets.fromLTRB(16, 13, 6, 13),
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: AppColors.border),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 44,
-                    alignment: Alignment.center,
-                    child: Text(
-                      _days[slot.weekday],
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w900,
-                        color: AppColors.primary,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '${_time(slot.startMinute)} – ${_time(slot.endMinute)}',
-                          style: const TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (slot.room != null) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            slot.room!,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: AppColors.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    onPressed: () => _removeSlot(i),
-                    icon: Icon(
-                      Icons.close_rounded,
-                      size: 19,
-                      color: AppColors.textMuted,
-                    ),
-                    tooltip: 'Remove',
-                  ),
-                ],
-              ),
+            _SlotRow(
+              slot: slot,
+              clash: _clash(slot),
+              onTap: () => _editSlot(i),
+              onRemove: () => _removeSlot(i),
             ),
 
         const SizedBox(height: 14),
         OutlinedButton.icon(
-          onPressed: () {
-            Feel.select();
-            _addSlot();
-          },
+          onPressed: _editSlot,
           icon: const Icon(Icons.add_rounded, size: 19),
           label: Text(_slots.isEmpty ? 'Add a class' : 'Add another'),
           style: OutlinedButton.styleFrom(
@@ -266,20 +254,119 @@ class _SubjectTimetableScreenState extends State<SubjectTimetableScreen> {
   );
 }
 
+/// One class in the week. Tapping it changes it.
+class _SlotRow extends StatelessWidget {
+  const _SlotRow({
+    required this.slot,
+    required this.clash,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final ClassSlot slot;
+  final String? clash;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 9),
+    child: Material(
+      color: AppColors.surface,
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(16, 13, 6, 13),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: clash == null ? AppColors.border : AppColors.warning,
+            ),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 44,
+                child: Text(
+                  weekdayNames[slot.weekday],
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.primary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${clockTime(slot.startMinute)} – '
+                      '${clockTime(slot.endMinute)}',
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (slot.room != null) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        slot.room!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                    if (clash != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        clash!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          height: 1.4,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.warning,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              IconButton(
+                onPressed: onRemove,
+                icon: const Icon(
+                  Icons.close_rounded,
+                  size: 19,
+                  color: AppColors.textMuted,
+                ),
+                tooltip: 'Remove this class',
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 /// One class in the week: which day, from when to when, and where.
 class _SlotSheet extends StatefulWidget {
-  const _SlotSheet({this.like});
+  const _SlotSheet({this.like, this.changing = false});
 
-  /// The last slot added, used for the defaults.
+  /// The one being changed, or the last one added, used for the defaults.
   final ClassSlot? like;
+  final bool changing;
 
   @override
   State<_SlotSheet> createState() => _SlotSheetState();
 }
 
 class _SlotSheetState extends State<_SlotSheet> {
-  static const _days = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-
   late int _weekday = widget.like?.weekday ?? 1;
   late int _start = widget.like?.startMinute ?? 8 * 60 + 30;
   late int _end = widget.like?.endMinute ?? 10 * 60;
@@ -291,14 +378,6 @@ class _SlotSheetState extends State<_SlotSheet> {
     super.dispose();
   }
 
-  static String _label(int minutes) {
-    final h = minutes ~/ 60;
-    final m = minutes % 60;
-    final suffix = h < 12 ? 'am' : 'pm';
-    final hour = h % 12 == 0 ? 12 : h % 12;
-    return '$hour:${m.toString().padLeft(2, '0')} $suffix';
-  }
-
   Future<void> _pick({required bool start}) async {
     final current = start ? _start : _end;
     final picked = await showTimePicker(
@@ -306,7 +385,7 @@ class _SlotSheetState extends State<_SlotSheet> {
       initialTime: TimeOfDay(hour: current ~/ 60, minute: current % 60),
       helpText: start ? 'Class starts' : 'Class ends',
     );
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     setState(() {
       final minutes = picked.hour * 60 + picked.minute;
       if (start) {
@@ -344,9 +423,9 @@ class _SlotSheetState extends State<_SlotSheet> {
               ),
             ),
             const SizedBox(height: 20),
-            const Text(
-              'Add a class',
-              style: TextStyle(fontSize: 19, fontWeight: FontWeight.w900),
+            Text(
+              widget.changing ? 'Change this class' : 'Add a class',
+              style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w900),
             ),
             const SizedBox(height: 20),
 
@@ -385,7 +464,7 @@ class _SlotSheetState extends State<_SlotSheet> {
                           ),
                         ),
                         child: Text(
-                          _days[d],
+                          weekdayNames[d],
                           style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w800,
@@ -406,7 +485,7 @@ class _SlotSheetState extends State<_SlotSheet> {
                 Expanded(
                   child: _TimeBox(
                     label: 'STARTS',
-                    value: _label(_start),
+                    value: clockTime(_start),
                     onTap: () => _pick(start: true),
                   ),
                 ),
@@ -414,7 +493,7 @@ class _SlotSheetState extends State<_SlotSheet> {
                 Expanded(
                   child: _TimeBox(
                     label: 'ENDS',
-                    value: _label(_end),
+                    value: clockTime(_end),
                     onTap: () => _pick(start: false),
                   ),
                 ),
@@ -488,9 +567,9 @@ class _SlotSheetState extends State<_SlotSheet> {
                     borderRadius: BorderRadius.circular(15),
                   ),
                 ),
-                child: const Text(
-                  'Add',
-                  style: TextStyle(fontWeight: FontWeight.w800),
+                child: Text(
+                  widget.changing ? 'Change it' : 'Add',
+                  style: const TextStyle(fontWeight: FontWeight.w800),
                 ),
               ),
             ),

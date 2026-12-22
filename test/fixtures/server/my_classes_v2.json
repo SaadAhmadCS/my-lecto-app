@@ -1,0 +1,49 @@
+{
+  "offers": [],
+  "subjects": [
+    {
+      "color": "#f16743",
+      "is_cr": false,
+      "slots": [
+        {
+          "end": 750,
+          "room": "B-2",
+          "start": 660,
+          "weekday": 3
+        }
+      ],
+      "is_lab": false,
+      "status": "approved",
+      "subject": "Compilers",
+      "teacher": null,
+      "class_id": "31e84632-c321-44d1-97d9-458b426bfa21",
+      "ended_as": null,
+      "ended_at": null,
+      "class_name": "BCS-6A",
+      "subject_id": "78b4da97-1a4b-4796-a8e2-29d093285453",
+      "is_recorder": false
+    },
+    {
+      "color": "#2e78e6",
+      "is_cr": false,
+      "slots": [
+        {
+          "end": 600,
+          "room": "A-1",
+          "start": 510,
+          "weekday": 1
+        }
+      ],
+      "is_lab": false,
+      "status": "approved",
+      "subject": "Computer Networks",
+      "teacher": "Dr. Net",
+      "class_id": "31e84632-c321-44d1-97d9-458b426bfa21",
+      "ended_as": null,
+      "ended_at": null,
+      "class_name": "BCS-6A",
+      "subject_id": "3e96cde8-608f-4795-b9e2-5ce7b18427dd",
+      "is_recorder": false
+    }
+  ]
+}

@@ -156,7 +156,12 @@ No heading, no explanation, no closing remarks — only the lines.
     for (var i = 0; i < x.length; i++) {
       final p = x[i];
       final q = y[i];
-      if (_numbered.hasMatch(p) || _numbered.hasMatch(q)) {
+      // One letter is a name, not an abbreviation: "C Programming" is not
+      // "Computer Programming".
+      if (_numbered.hasMatch(p) ||
+          _numbered.hasMatch(q) ||
+          p.length == 1 ||
+          q.length == 1) {
         if (p != q) return false;
       } else if (!p.startsWith(q) && !q.startsWith(p)) {
         return false;

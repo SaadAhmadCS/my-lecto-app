@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lecto's face in one colour, for reminders and class notices in the status
+     bar. The eyes and the smile are holes, so it reads at 24dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M8,3h8a5,5 0,0 1,5 5v8a5,5 0,0 1,-5 5h-8a5,5 0,0 1,-5 -5v-8a5,5 0,0 1,5 -5zM7.6,10.4a1.5,1.5 0,1 0,3 0a1.5,1.5 0,1 0,-3 0zM13.4,10.4a1.5,1.5 0,1 0,3 0a1.5,1.5 0,1 0,-3 0zM8.6,13.8q3.4,3.8 6.8,0q-3.4,1.8 -6.8,0z" />
+</vector>

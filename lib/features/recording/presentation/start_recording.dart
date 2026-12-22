@@ -8,6 +8,7 @@ import '../../timetable/services/class_reminder_service.dart';
 import '../data/local/recording_database.dart';
 import 'bloc/recording_bloc.dart';
 import 'bloc/recording_event.dart';
+import 'bloc/recording_state.dart';
 
 /// Start recording in [subjectId], knowing about the timetable.
 ///
@@ -40,7 +41,20 @@ Future<void> startRecordingIn(BuildContext context, String subjectId) async {
   }
 
   bloc.add(StartRecordingEvent(subjectId: subjectId, title: title));
-  if (slot != null) await reminders.scheduleEndNudge(slot);
+  if (slot == null) return;
+
+  // Only once it is really recording: a "class ended, still recording" nudge
+  // for a recording that never started would send somebody looking for it.
+  try {
+    final settled = await bloc.stream
+        .firstWhere(
+          (state) => state is RecordingInProgress || state is RecordingError,
+        )
+        .timeout(const Duration(seconds: 30));
+    if (settled is RecordingInProgress) await reminders.scheduleEndNudge(slot);
+  } catch (_) {
+    // Still starting after half a minute, or the app is closing: no nudge.
+  }
 }
 
 String _date(DateTime date) {

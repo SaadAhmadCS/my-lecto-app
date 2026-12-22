@@ -3,20 +3,23 @@ import 'package:flutter/material.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_spacing.dart';
 
-/// Storage left and how much of the lecture is safely written to disk.
+/// The room left on the phone, and how many photos of the board there are.
 ///
-/// There is no connectivity indicator: the app has no network permission, so
-/// online or offline makes no difference to anything it does.
+/// There is no connectivity indicator: recording never needs the internet.
 class StorageStatusBar extends StatelessWidget {
   final int availableMB;
   final bool isStorageLow;
-  final int completedChunks;
+
+  /// "Room for about 40 min more", when it is low.
+  final String? roomLeft;
+  final int photos;
 
   const StorageStatusBar({
     super.key,
     required this.availableMB,
     required this.isStorageLow,
-    required this.completedChunks,
+    this.roomLeft,
+    this.photos = 0,
   });
 
   @override
@@ -40,28 +43,27 @@ class StorageStatusBar extends StatelessWidget {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          // Storage
-          _buildIndicator(
-            icon: Icons.storage_rounded,
-            label: _formatStorage(),
-            color: isStorageLow
-                ? AppColors.warning
-                : AppColors.textSecondaryDark,
+          Flexible(
+            child: _buildIndicator(
+              icon: Icons.storage_rounded,
+              label: roomLeft ?? _formatStorage(),
+              color: isStorageLow
+                  ? AppColors.warning
+                  : AppColors.textSecondaryDark,
+            ),
           ),
-
-          // Separator
           Container(
             height: 16,
             width: 1,
+            margin: const EdgeInsets.symmetric(horizontal: AppSpacing.sm),
             color: AppColors.textTertiaryDark.withValues(alpha: 0.2),
           ),
-
-          // Parts written to disk. Nothing is uploaded, so a cloud icon here
-          // would suggest something the app does not do.
           _buildIndicator(
-            icon: Icons.save_rounded,
-            label: '$completedChunks saved',
-            color: AppColors.success,
+            icon: Icons.photo_camera_outlined,
+            label: photos == 0
+                ? 'No photos yet'
+                : '$photos photo${photos == 1 ? '' : 's'}',
+            color: AppColors.textSecondaryDark,
           ),
         ],
       ),
@@ -78,12 +80,15 @@ class StorageStatusBar extends StatelessWidget {
       children: [
         Icon(icon, size: 14, color: color),
         const SizedBox(width: 4),
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w500,
-            color: color,
+        Flexible(
+          child: Text(
+            label,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: color,
+            ),
           ),
         ),
       ],
@@ -91,10 +96,10 @@ class StorageStatusBar extends StatelessWidget {
   }
 
   String _formatStorage() {
-    if (availableMB < 0) return 'Unknown';
+    if (availableMB < 0) return 'Space: checking';
     if (availableMB >= 1024) {
-      return '${(availableMB / 1024).toStringAsFixed(1)}GB';
+      return '${(availableMB / 1024).toStringAsFixed(1)} GB free';
     }
-    return '${availableMB}MB';
+    return '$availableMB MB free';
   }
 }

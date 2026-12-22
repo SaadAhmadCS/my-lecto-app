@@ -4,6 +4,9 @@ import 'package:go_router/go_router.dart';
 import 'item_detail_sheet.dart';
 
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/utils/calendar_days.dart';
+import '../../../class_space/data/class_models.dart' hide ClassSlot;
+import '../../../class_space/data/class_posts_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../timetable/data/class_slot.dart';
 import '../../../timetable/data/timetable_dao.dart';
@@ -11,15 +14,20 @@ import '../../data/home_digest.dart';
 
 /// Everything that wants the student's attention, behind the bell.
 ///
-/// Three kinds, most urgent first: tasks that are overdue or due today,
-/// lectures still waiting to be sent to their AI, and the next class. Each
-/// row goes straight to where it can be dealt with.
+/// Four kinds, most urgent first: tasks that are overdue or due today, what
+/// the CRs have said, lectures still waiting to be sent to their AI, and the
+/// next class. Each row goes straight to where it can be dealt with.
 class InboxSheet extends StatefulWidget {
   final HomeDigest digest;
+  final void Function(HomeTask task) onToggle;
 
-  const InboxSheet._({required this.digest});
+  const InboxSheet._({required this.digest, required this.onToggle});
 
-  static Future<void> show(BuildContext context, HomeDigest digest) {
+  static Future<void> show(
+    BuildContext context,
+    HomeDigest digest, {
+    required void Function(HomeTask task) onToggle,
+  }) {
     return showModalBottomSheet<void>(
       context: context,
       useRootNavigator: true,
@@ -32,24 +40,22 @@ class InboxSheet extends StatefulWidget {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      builder: (_) => InboxSheet._(digest: digest),
+      builder: (_) => InboxSheet._(digest: digest, onToggle: onToggle),
     );
   }
 
-  /// Items that deserve the bell's dot: urgent tasks and waiting lectures.
-  /// The next class is useful to see but not something to act on.
+  /// Items that deserve the bell's dot: urgent tasks, news nobody has looked
+  /// at, and waiting lectures. The next class is useful to see but not
+  /// something to act on.
   static int attentionCount(HomeDigest digest) =>
-      _urgentTasks(digest).length + digest.awaitingCount;
+      _urgentTasks(digest).length +
+      digest.notices.where((post) => !post.seen).length +
+      digest.awaitingCount;
 
-  static List<HomeTask> _urgentTasks(HomeDigest digest) {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    return digest.tasks.where((task) {
-      final due = task.dueAt;
-      if (task.done || due == null) return false;
-      return !DateTime(due.year, due.month, due.day).isAfter(today);
-    }).toList();
-  }
+  static List<HomeTask> _urgentTasks(HomeDigest digest) => [
+    for (final task in digest.openTasks)
+      if (task.dueAt case final due? when daysFromToday(due) <= 0) task,
+  ];
 
   @override
   State<InboxSheet> createState() => _InboxSheetState();
@@ -69,8 +75,16 @@ class _InboxSheetState extends State<InboxSheet> {
   Future<void> _load() async {
     final feed = context.read<RecordingFeed>();
     final timetable = context.read<TimetableDao>();
-    final recordings = await feed.list();
-    final slots = await timetable.list();
+    var recordings = const <Map<String, dynamic>>[];
+    var slots = const <ClassSlot>[];
+    try {
+      recordings = await feed.list();
+      slots = await timetable.list();
+      await const ClassPostsDao().markAllSeen();
+    } catch (e) {
+      // What is due is already here, and is the part that matters.
+      debugPrint('InboxSheet: could not read everything: $e');
+    }
 
     final now = DateTime.now();
     ClassSlot? next;
@@ -99,7 +113,11 @@ class _InboxSheetState extends State<InboxSheet> {
   @override
   Widget build(BuildContext context) {
     final urgent = InboxSheet._urgentTasks(widget.digest);
-    final empty = urgent.isEmpty && _awaiting.isEmpty;
+    final notices = widget.digest.notices;
+    final empty = urgent.isEmpty && _awaiting.isEmpty && notices.isEmpty;
+    // Old news is still worth finding again, but it does not need anybody.
+    final calm =
+        urgent.isEmpty && _awaiting.isEmpty && notices.every((p) => p.seen);
 
     return SafeArea(
       top: false,
@@ -121,7 +139,7 @@ class _InboxSheetState extends State<InboxSheet> {
             ),
             const SizedBox(height: 16),
             Text(
-              empty ? 'All caught up' : 'Needs you',
+              calm ? 'All caught up' : 'Needs you',
               style: const TextStyle(
                 fontSize: 24,
                 fontWeight: FontWeight.w900,
@@ -170,7 +188,30 @@ class _InboxSheetState extends State<InboxSheet> {
                               // not stacked on top of it.
                               onTap: () {
                                 Navigator.of(context).pop();
-                                ItemDetailSheet.showTask(context, task: task);
+                                ItemDetailSheet.showTask(
+                                  context,
+                                  task: task,
+                                  onToggle: () => widget.onToggle(task),
+                                );
+                              },
+                            ),
+                        ],
+                        if (notices.isNotEmpty) ...[
+                          _Label('From your class', notices.length),
+                          for (final post in notices)
+                            _Row(
+                              icon: noticeIcon(post),
+                              tint: post.seen
+                                  ? AppColors.surfaceMuted
+                                  : AppColors.tintLavender,
+                              ink: post.seen
+                                  ? AppColors.textSecondary
+                                  : AppColors.inkLavender,
+                              title: post.title,
+                              subtitle: noticeLine(post),
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                ItemDetailSheet.showNotice(context, post: post);
                               },
                             ),
                         ],
@@ -215,12 +256,7 @@ class _InboxSheetState extends State<InboxSheet> {
   }
 
   static String _dueLabel(DateTime due) {
-    final now = DateTime.now();
-    final days = DateTime(
-      due.year,
-      due.month,
-      due.day,
-    ).difference(DateTime(now.year, now.month, now.day)).inDays;
+    final days = daysFromToday(due);
     if (days == -1) return 'Overdue by a day';
     if (days < 0) return 'Overdue by ${-days} days';
     return 'Due today';
@@ -233,11 +269,7 @@ class _InboxSheetState extends State<InboxSheet> {
       TimeOfDay.fromDateTime(start),
       alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
     );
-    final days = DateTime(
-      start.year,
-      start.month,
-      start.day,
-    ).difference(DateTime(now.year, now.month, now.day)).inDays;
+    final days = daysFromToday(start);
     final day = switch (days) {
       0 => 'Today',
       1 => 'Tomorrow',
@@ -246,6 +278,17 @@ class _InboxSheetState extends State<InboxSheet> {
     return '$day $time';
   }
 }
+
+/// How a kind of news is drawn, here and on Home.
+IconData noticeIcon(ClassPost post) => switch (post.kind) {
+  'cancelled' => Icons.event_busy_rounded,
+  'slides' => Icons.slideshow_rounded,
+  _ => Icons.campaign_rounded,
+};
+
+/// "Class cancelled · Database Systems · 2 days ago"
+String noticeLine(ClassPost post) =>
+    [post.label, ?post.subjectName, agoFrom(post.createdAt)].join(' · ');
 
 class _Label extends StatelessWidget {
   final String text;

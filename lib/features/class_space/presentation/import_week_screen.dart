@@ -10,6 +10,7 @@ import '../../../shared/widgets/page_title.dart';
 import '../../../shared/widgets/primary_pill_button.dart';
 import '../../timetable/services/timetable_import.dart';
 import '../data/class_admin_repo.dart';
+import '../data/class_models.dart' show clockTime, weekdayNames;
 import '../data/class_server.dart';
 
 /// Setting up a whole class from a photo of the timetable.
@@ -23,14 +24,9 @@ import '../data/class_server.dart';
 /// they import their own timetable: pick the picture, send it to your AI with
 /// the instructions, paste the reply. The difference is only where it lands.
 class ImportWeekScreen extends StatefulWidget {
-  const ImportWeekScreen({
-    super.key,
-    required this.classId,
-    required this.className,
-  });
+  const ImportWeekScreen({super.key, required this.cls});
 
-  final String classId;
-  final String className;
+  final ManagedClass cls;
 
   @override
   State<ImportWeekScreen> createState() => _ImportWeekScreenState();
@@ -38,23 +34,11 @@ class ImportWeekScreen extends StatefulWidget {
 
 class _ImportWeekScreenState extends State<ImportWeekScreen> {
   static const _repo = ClassAdminRepo();
-  static const _days = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-
   XFile? _picture;
   bool _shared = false;
   TimetableParse? _parse;
   bool _saving = false;
   String? _error;
-
-  static String _time(int minutes) {
-    final h = minutes ~/ 60;
-    final m = minutes % 60;
-    final suffix = h < 12 ? 'am' : 'pm';
-    final hour = h % 12 == 0 ? 12 : h % 12;
-    return m == 0
-        ? '$hour$suffix'
-        : '$hour:${m.toString().padLeft(2, '0')}$suffix';
-  }
 
   Future<void> _pick() async {
     try {
@@ -121,7 +105,7 @@ class _ImportWeekScreenState extends State<ImportWeekScreen> {
     });
     try {
       final done = await _repo.importWeek(
-        classId: widget.classId,
+        classId: widget.cls.id,
         week: parse.classes,
       );
       Feel.done();
@@ -129,9 +113,13 @@ class _ImportWeekScreenState extends State<ImportWeekScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '${done.subjects} ${done.subjects == 1 ? 'subject' : 'subjects'} '
-            'added · ${done.classes} '
-            '${done.classes == 1 ? 'class' : 'classes'} a week',
+            [
+              if (done.subjects > 0)
+                '${done.subjects} '
+                    '${done.subjects == 1 ? 'subject' : 'subjects'} added',
+              '${done.classes} '
+                  '${done.classes == 1 ? 'class' : 'classes'} a week saved',
+            ].join(' · '),
           ),
         ),
       );
@@ -155,7 +143,7 @@ class _ImportWeekScreenState extends State<ImportWeekScreen> {
   @override
   Widget build(BuildContext context) => Scaffold(
     backgroundColor: AppColors.background,
-    appBar: AppBar(title: Text(widget.className)),
+    appBar: AppBar(title: Text(widget.cls.name)),
     body: _parse == null ? _steps() : _review(_parse!),
   );
 
@@ -192,7 +180,9 @@ class _ImportWeekScreenState extends State<ImportWeekScreen> {
         body: 'Nothing is saved until you have seen what it read.',
         done: false,
         action: 'Paste',
-        onTap: _shared ? _paste : null,
+        // Always open. The reply may have been copied an hour ago, and Android
+        // closes this app while the AI app is being used.
+        onTap: _paste,
         last: true,
       ),
 
@@ -235,27 +225,26 @@ class _ImportWeekScreenState extends State<ImportWeekScreen> {
   );
 
   Widget _review(TimetableParse parse) {
-    // Grouped the way it will be saved, so what is reviewed is what happens.
-    final byName = <String, List<ImportedClass>>{};
-    for (final c in parse.classes) {
-      final name = c.isLab ? '${c.subject} Lab' : c.subject;
-      byName.putIfAbsent(name, () => []).add(c);
-    }
+    final courses = ClassAdminRepo.coursesIn(parse.classes);
+    final known = [
+      for (final s in widget.cls.subjects)
+        (id: s.id, name: s.name, isLab: s.isLab),
+    ];
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
       children: [
         PageTitle(
           title:
-              '${byName.length} '
-              '${byName.length == 1 ? 'subject' : 'subjects'}',
+              '${courses.length} '
+              '${courses.length == 1 ? 'subject' : 'subjects'}',
           subtitle:
-              '${parse.classes.length} classes a week · check it before '
-              'saving',
+              '${parse.classes.length} classes a week. Check them before you '
+              'save',
         ),
         const SizedBox(height: 18),
 
-        for (final entry in byName.entries)
+        for (final course in courses)
           Container(
             margin: const EdgeInsets.only(bottom: 10),
             padding: const EdgeInsets.fromLTRB(16, 13, 16, 14),
@@ -268,21 +257,32 @@ class _ImportWeekScreenState extends State<ImportWeekScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  entry.key,
+                  course.name,
                   style: const TextStyle(
                     fontSize: 14.5,
                     fontWeight: FontWeight.w800,
                   ),
                 ),
-                const SizedBox(height: 6),
-                for (final c in entry.value)
+                const SizedBox(height: 2),
+                Text(
+                  ClassAdminRepo.matching(course, known) == null
+                      ? 'New subject'
+                      : 'In your class already. Its times will be replaced',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.inkMint,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                for (final c in [...course.slots]..sort(slotOrder))
                   Padding(
                     padding: const EdgeInsets.only(top: 3),
                     child: Text(
-                      '${_days[c.weekday]}  ${_time(c.startMinute)} – '
-                      '${_time(c.endMinute)}'
+                      '${weekdayNames[c.weekday]}  ${clockTime(c.startMinute)}'
+                      ' – ${clockTime(c.endMinute)}'
                       '${c.room == null ? '' : '   ·   ${c.room}'}',
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontSize: 12.5,
                         color: AppColors.textSecondary,
                       ),

@@ -46,6 +46,12 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
   List<PrepLecture> _lectures = const [];
   List<PrepExam> _announced = const [];
 
+  /// What the class representative posted about this course.
+  List<PostedNote> _posted = const [];
+
+  /// Why the course could not be read, in words a student can act on.
+  String? _loadError;
+
   /// The announced exam picked, or null for [_customTitle].
   PrepExam? _exam;
   String _customTitle = _commonExams.first;
@@ -67,9 +73,21 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
   }
 
   Future<void> _loadCourses() async {
-    final all = await _subjects.listSubjects();
+    final List<Map<String, dynamic>> all;
+    try {
+      all = await _subjects.listSubjects(past: true);
+    } catch (e) {
+      _failed(e);
+      return;
+    }
+    // This semester's, and a past one only when that is the one they opened
+    // it from.
     final courses = all
-        .where((s) => s['id'] != RecordingDatabase.unsortedSubjectId)
+        .where(
+          (s) =>
+              s['id'] != RecordingDatabase.unsortedSubjectId &&
+              (s['endedAs'] == null || s['id'] == widget.subjectId),
+        )
         .toList();
     if (!mounted) return;
 
@@ -103,31 +121,53 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
     setState(() {
       _course = course;
       _isLoading = true;
+      _loadError = null;
     });
-    final lectures = await ExamPrepService.lectures(course['id'] as String);
-    final announced = ExamPrepService.announcedExams(lectures);
+    final List<PrepLecture> lectures;
+    final List<PostedNote> posted;
+    try {
+      final id = course['id'] as String;
+      lectures = await ExamPrepService.lectures(id);
+      posted = await ExamPrepService.classPosts(id);
+    } catch (e) {
+      if (_course == course) _failed(e);
+      return;
+    }
+    final announced = ExamPrepService.announcedExams(lectures, posted: posted);
     if (!mounted || _course != course) return;
 
     PrepExam? exam;
-    if (preselect && widget.examTitle != null) {
+    final asked = preselect ? widget.examTitle : null;
+    if (asked != null) {
       for (final e in announced) {
         final sameDate =
             widget.examDate == null ||
             (e.date != null &&
                 e.date!.toIso8601String().startsWith(widget.examDate!));
-        if (e.title == widget.examTitle && sameDate) exam = e;
+        if (e.title == asked && sameDate) exam = e;
       }
+      // Asked for a quiz this course no longer lists (the notes were redone,
+      // the CR renamed it): prepare for that one by name. Quietly picking the
+      // next one instead sent students off revising for the wrong quiz.
+      if (exam == null) {
+        _customTitle = asked;
+        _customDate = widget.examDate == null
+            ? null
+            : DateTime.tryParse(widget.examDate!);
+      }
+    } else {
+      // The next announced exam is the likeliest reason to be here.
+      exam =
+          announced.isEmpty ||
+              (announced.first.date != null &&
+                  announced.first.date!.isBefore(_today))
+          ? null
+          : announced.first;
     }
-    // The next announced exam is the likeliest reason to be here.
-    exam ??=
-        announced.isEmpty ||
-            (announced.first.date != null &&
-                announced.first.date!.isBefore(_today))
-        ? null
-        : announced.first;
 
     setState(() {
       _lectures = lectures;
+      _posted = posted;
       _announced = announced;
       _exam = exam;
       _isLoading = false;
@@ -135,6 +175,15 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
       _includeTranscripts =
           ExamPrepService.wordCount(_chosen, includeTranscripts: true) <=
           ExamPrepService.largePackWords;
+    });
+  }
+
+  /// A spinner that never ends is worse than saying what went wrong.
+  void _failed(Object error) {
+    if (!mounted) return;
+    setState(() {
+      _isLoading = false;
+      _loadError = ErrorMessages.from(error, action: 'open this course');
     });
   }
 
@@ -275,9 +324,9 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
       final name = course['name'] as String? ?? 'Course';
       final teacher = course['teacher'] as String?;
       final chosen = _chosen;
-      // What the class group said about this course goes in beside the
-      // lectures — it is often the most recent word on what is examinable.
-      final posted = await ExamPrepService.classPosts(course['id'] as String);
+      // What the CR posted about this course goes in beside the lectures: it
+      // is often the most recent word on what is examinable.
+      final posted = _posted;
       // Say only what the file actually holds: lectures recorded since the
       // study guide replaced the transcript have none.
       final hasTranscripts = ExamPrepService.packHasTranscripts(
@@ -361,7 +410,13 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
             const SizedBox(height: 18),
             const _Hero(),
             const SizedBox(height: 24),
-            if (_courses.isEmpty && !_isLoading)
+            if (_loadError != null && _courses.isEmpty)
+              _Empty(
+                icon: Icons.error_outline_rounded,
+                title: 'Couldn’t open your courses',
+                body: _loadError!,
+              )
+            else if (_courses.isEmpty && !_isLoading)
               const _Empty(
                 icon: Icons.folder_off_outlined,
                 title: 'No courses yet',
@@ -375,7 +430,13 @@ class _ExamPrepScreenState extends State<ExamPrepScreen> {
                 onPick: _pickCourse,
               ),
               const SizedBox(height: 24),
-              if (_isLoading)
+              if (_loadError != null)
+                _Empty(
+                  icon: Icons.error_outline_rounded,
+                  title: 'Couldn’t open this course',
+                  body: _loadError!,
+                )
+              else if (_isLoading)
                 const Padding(
                   padding: EdgeInsets.all(32),
                   child: Center(

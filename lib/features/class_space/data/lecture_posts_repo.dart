@@ -1,7 +1,9 @@
-import 'package:flutter/foundation.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show PostgrestException;
 
+import '../../../core/services/notes_parser.dart';
 import '../../subjects/data/subject_matcher.dart';
 import 'class_models.dart';
+import 'class_populator.dart';
 import 'class_server.dart';
 import 'enrolment_store.dart';
 
@@ -14,9 +16,7 @@ class PostedLecture {
     required this.author,
     required this.title,
     required this.authorIsMe,
-    this.notesMarkdown,
-    this.minutes,
-    this.thanks = 0,
+    this.startMinute,
   });
 
   final String id;
@@ -26,10 +26,9 @@ class PostedLecture {
   final String title;
   final bool authorIsMe;
 
-  /// Null when only the fact of it was fetched, not the notes themselves.
-  final String? notesMarkdown;
-  final int? minutes;
-  final int thanks;
+  /// When in the day it was, for a subject taught twice. Null when whoever
+  /// shared it did so before the app said.
+  final int? startMinute;
 
   static PostedLecture? fromJson(Map<String, dynamic> json, String? me) {
     final id = json['id'] as String?;
@@ -44,9 +43,7 @@ class PostedLecture {
       author: (json['author_name'] as String?)?.trim() ?? 'a classmate',
       title: (json['title'] as String?)?.trim() ?? 'Lecture',
       authorIsMe: me != null && authorId == me,
-      notesMarkdown: json['notes_markdown'] as String?,
-      minutes: (json['minutes'] as num?)?.toInt(),
-      thanks: (json['thanks'] as num?)?.toInt() ?? 0,
+      startMinute: (json['start_minute'] as num?)?.toInt(),
     );
   }
 }
@@ -64,160 +61,185 @@ class PostedLecture {
 class LecturePostsRepo {
   const LecturePostsRepo();
 
-  /// Which enrolled subject a local subject name belongs to, if any.
+  /// Which enrolled subject a folder on this phone belongs to, if any.
   ///
-  /// Matched by name because the lecture was filed under a folder on this
-  /// phone, which the class server has never heard of. "Advance Database" and
-  /// "Advanced Database Systems" are the same course to a student and two
-  /// strings to a computer, which is what the matcher is for.
-  EnrolledSubject? subjectFor(String? localName) {
-    final name = localName?.trim();
-    if (name == null || name.isEmpty) return null;
+  /// By [classSubjectId] when the folder came from the class or was joined to
+  /// it. By name otherwise: "Advance Database" and "Advanced Database Systems"
+  /// are the same course to a student and two strings to a computer, which is
+  /// what the matcher is for.
+  EnrolledSubject? subjectFor(String? localName, {String? classSubjectId}) {
     final mine = EnrolmentStore.approved;
-    if (mine.isEmpty) return null;
+    if (classSubjectId != null) {
+      return mine.where((s) => s.subjectId == classSubjectId).firstOrNull;
+    }
+    // By name, only a subject still running: "Machine Learning" this term is
+    // not last term's, whose lectures the class has already filed away.
+    final running = mine.where((s) => !s.isEnded).toList();
+    final name = localName?.trim();
+    if (name == null || name.isEmpty || running.isEmpty) return null;
 
-    for (final s in mine) {
+    for (final s in running) {
       if (s.name.toLowerCase() == name.toLowerCase()) return s;
     }
     final guess = SubjectMatcher.guess(name, [
-      for (final s in mine) {'id': s.subjectId, 'name': s.name},
+      for (final s in running) {'id': s.subjectId, 'name': s.name},
     ]);
     if (guess == null) return null;
-    for (final s in mine) {
+    for (final s in running) {
       if (s.subjectId == guess) return s;
     }
     return null;
   }
 
-  /// Whether somebody has already published this lecture.
+  /// What the class already has from this subject on this day, in the order it
+  /// was shared.
   ///
   /// Asked *before* a recorder starts the work, not after. The point of the
   /// whole arrangement is that the second person to have the idea is told
   /// "Ahmed did Wednesday already" rather than spending an evening on it and
   /// finding out at the end.
-  Future<PostedLecture?> alreadyPosted({
+  ///
+  /// Throws a [ClassError] when nobody can say. "I could not ask" used to come
+  /// back as "nobody has", and then the evening was wasted anyway.
+  Future<List<PostedLecture>> postedOn({
     required String subjectId,
-    required DateTime lectureDate,
-  }) async {
-    final me = await ClassServer.signIn();
-    final client = ClassServer.client;
-    if (client == null) return null;
-    try {
-      final rows = await client
-          .from('lecture_posts')
-          .select(
-            'id, subject_id, lecture_date, author_id, author_name, '
-            'title, minutes, thanks',
-          )
-          .eq('subject_id', subjectId)
-          .eq('lecture_date', _day(lectureDate))
-          .limit(1);
-      final list = rows as List;
-      if (list.isEmpty) return null;
-      return PostedLecture.fromJson(
-        (list.first as Map).cast<String, dynamic>(),
-        me,
-      );
-    } catch (e) {
-      debugPrint('LecturePosts: could not check the lecture ($e)');
-      return null;
+    required DateTime day,
+  }) => ClassServer.ask((client, me) async {
+    // Everything, rather than a list of columns: a class server that has not
+    // been updated has no `start_minute`, and naming it would be refused.
+    final rows = await client
+        .from('lecture_posts')
+        .select()
+        .eq('subject_id', subjectId)
+        .eq('lecture_date', _day(day))
+        .order('created_at', ascending: true);
+    return [for (final row in rows) ?PostedLecture.fromJson(row, me)];
+  });
+
+  /// Which of [posted] is the class recorded at [at], if any.
+  ///
+  /// With one class that day it is whatever is there. With two, it is the one
+  /// that says it was the same class; one that does not say is offered back as
+  /// [unsure], because only the student can tell.
+  static ({PostedLecture? same, PostedLecture? unsure}) sameClass(
+    List<PostedLecture> posted, {
+    required List<ClassSlot> slots,
+    required DateTime at,
+  }) {
+    final classes = [
+      for (final s in slots)
+        if (s.weekday == at.weekday) s,
+    ]..sort((a, b) => a.startMinute.compareTo(b.startMinute));
+    if (classes.length < 2) {
+      // Their own first: that is the one they can change.
+      final mine = posted.where((p) => p.authorIsMe).firstOrNull;
+      return (same: mine ?? posted.firstOrNull, unsure: null);
     }
+
+    final mine = ClassPopulator.meetingAt(classes, at.hour * 60 + at.minute);
+    PostedLecture? unsure;
+    for (final p in posted) {
+      final start = p.startMinute;
+      if (start == null) {
+        unsure ??= p;
+      } else if (ClassPopulator.meetingAt(classes, start) == mine) {
+        return (same: p, unsure: null);
+      }
+    }
+    return (same: null, unsure: unsure);
   }
 
-  /// Publish this lecture to everybody who takes the subject.
+  /// Give this lecture to everybody who takes the subject.
+  ///
+  /// [replace] is the one to change rather than add to. The ticks come out of
+  /// it: what this student has finished is not news about what the class has.
   Future<void> publish({
     required String subjectId,
-    required DateTime lectureDate,
+    required DateTime recordedAt,
     required String title,
     required String notesMarkdown,
     bool hasTranscript = false,
     int? minutes,
+    PostedLecture? replace,
   }) async {
-    final me = await ClassServer.signIn();
-    final client = ClassServer.client;
-    if (client == null || me == null) {
-      throw const ClassError('Could not reach the server. Check your signal.');
-    }
-    try {
-      await client.from('lecture_posts').upsert({
-        'subject_id': subjectId,
-        'lecture_date': _day(lectureDate),
-        'author_id': me,
-        'author_name': await ClassServer.myName(),
-        'title': title.trim(),
-        'notes_markdown': notesMarkdown,
-        'has_transcript': hasTranscript,
-        if (minutes != null) 'minutes': minutes,
-      }, onConflict: 'subject_id,lecture_date');
-    } catch (e) {
-      // The one conflict worth a sentence of its own: somebody else got there
-      // first, and the row is theirs, so the update is refused.
-      throw const ClassError(
-        'Somebody in your class has already posted this lecture.',
-      );
-    }
-  }
+    // Never the transcript. The student was told only the notes go; the
+    // teacher's every word does not belong on the server or in forty phones.
+    final notes = NotesParser.untickAll(
+      NotesParser.withMarkdownHeadings(
+        NotesParser.withoutTranscript(notesMarkdown),
+      ),
+    );
+    final name = await ClassServer.myName();
 
-  /// Everything published for these subjects that this phone has not seen.
-  ///
-  /// Notes included: somebody who missed Monday reads them on the bus, which
-  /// is exactly where there is no signal.
-  Future<List<PostedLecture>> since(
-    DateTime? when, {
-    required List<String> subjectIds,
-  }) async {
-    if (subjectIds.isEmpty) return const [];
-    final me = await ClassServer.signIn();
-    final client = ClassServer.client;
-    if (client == null) return const [];
-    try {
-      var query = client
-          .from('lecture_posts')
-          .select(
-            'id, subject_id, lecture_date, author_id, author_name, '
-            'title, notes_markdown, minutes, thanks, created_at',
-          )
-          .inFilter('subject_id', subjectIds);
-      if (when != null) {
-        query = query.gt('created_at', when.toUtc().toIso8601String());
-      }
-      // Oldest first, so lectures are written in the order they happened.
-      final rows = await query.order('created_at', ascending: true);
-      return [
-        for (final raw in (rows as List))
-          ?PostedLecture.fromJson((raw as Map).cast<String, dynamic>(), me),
-      ];
-    } catch (e) {
-      debugPrint('LecturePosts: could not fetch lectures ($e)');
-      return const [];
-    }
-  }
+    await ClassServer.ask(
+      (client, me) async {
+        try {
+          await client.rpc(
+            'publish_lecture',
+            params: {
+              'p_subject': subjectId,
+              'p_date': _day(recordedAt),
+              'p_title': title.trim(),
+              'p_notes': notes,
+              'p_minutes': minutes,
+              'p_has_transcript': hasTranscript,
+              'p_start_minute': recordedAt.hour * 60 + recordedAt.minute,
+              'p_replace': replace?.id,
+            },
+          );
+          return;
+        } on PostgrestException catch (e) {
+          // A class server from before this function: the long way round.
+          if (e.code != 'PGRST202') rethrow;
+        }
 
-  /// Say thank you to whoever published this one, or take it back.
-  ///
-  /// The only reward on offer for doing the work, so it is one tap and the
-  /// count is kept by the database rather than by whoever wants a bigger one.
-  Future<void> thank(String postId, {required bool yes}) async {
-    final me = await ClassServer.signIn();
-    final client = ClassServer.client;
-    if (client == null || me == null) return;
-    try {
-      if (yes) {
-        await client.from('lecture_thanks').upsert({
-          'post_id': postId,
-          'user_id': me,
+        final values = {
+          'title': title.trim(),
+          'notes_markdown': notes,
+          'has_transcript': hasTranscript,
+          'minutes': ?minutes,
+        };
+        if (replace != null) {
+          final changed = await client
+              .from('lecture_posts')
+              .update(values)
+              .eq('id', replace.id)
+              .select('id');
+          if (changed.isEmpty) {
+            throw const ClassError(
+              'That lecture is not there any more. Share this one as a new '
+              'lecture instead.',
+            );
+          }
+          return;
+        }
+        final sitting = await client.rpc(
+          'next_sitting',
+          params: {'p_subject': subjectId, 'p_date': _day(recordedAt)},
+        );
+        await client.from('lecture_posts').insert({
+          ...values,
+          'subject_id': subjectId,
+          'lecture_date': _day(recordedAt),
+          'sitting': sitting is int ? sitting : 1,
+          'author_id': me,
+          'author_name': name,
         });
-      } else {
-        await client
-            .from('lecture_thanks')
-            .delete()
-            .eq('post_id', postId)
-            .eq('user_id', me);
-      }
-    } catch (e) {
-      debugPrint('LecturePosts: could not record the thanks ($e)');
-    }
+      },
+      taken:
+          'Somebody in your class shared this lecture a moment ago. Your class '
+          'has it.',
+      refused:
+          'Your CR has not let you into this subject yet, so you cannot share '
+          'to it.',
+    );
   }
+
+  /// Take back a lecture this phone shared.
+  Future<void> takeBack(PostedLecture post) => ClassServer.ask(
+    (client, _) => client.from('lecture_posts').delete().eq('id', post.id),
+    refused: 'Only whoever shared it, or a CR, can take it back.',
+  );
 
   /// A lecture belongs to a day, not to a moment. Two recorders in the same
   /// room are minutes apart and must land on the same date.

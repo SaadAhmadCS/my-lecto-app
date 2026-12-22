@@ -3,6 +3,10 @@ import 'package:go_router/go_router.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
+import '../../../../core/utils/calendar_days.dart';
+import '../../../../shared/widgets/linked_text.dart';
+import '../../../class_space/data/class_models.dart';
+import '../../../class_space/data/class_posts_dao.dart';
 import '../../data/home_digest.dart';
 
 /// What an assignment, quiz, task or deadline actually is.
@@ -26,6 +30,7 @@ class ItemDetailSheet extends StatelessWidget {
     this.details,
     this.dueAt,
     this.postedBy,
+    this.postedAt,
     this.recordingId,
     this.recordingTitle,
     this.done,
@@ -42,6 +47,7 @@ class ItemDetailSheet extends StatelessWidget {
 
   /// The CR who announced it, when one did.
   final String? postedBy;
+  final DateTime? postedAt;
 
   /// The lecture it came out of, when it came out of one.
   final String? recordingId;
@@ -59,14 +65,15 @@ class ItemDetailSheet extends StatelessWidget {
   }) => _show(
     context,
     ItemDetailSheet._(
-      kind: task.isAssignment ? 'Assignment' : 'Task',
+      kind: task.label,
       title: task.text,
       subjectName: task.subjectName,
       subjectColor: task.subjectColor,
       details: task.details,
       dueAt: task.dueAt,
       postedBy: task.postedBy,
-      recordingId: task.fromClass ? null : task.recordingId,
+      // A lecture may have said it as well as the CR, so there is one to open.
+      recordingId: task.recordingId,
       recordingTitle: task.recordingTitle,
       done: task.done,
       onToggle: onToggle,
@@ -80,16 +87,33 @@ class ItemDetailSheet extends StatelessWidget {
   }) => _show(
     context,
     ItemDetailSheet._(
-      // The enum already carries the word a person would use for it.
-      kind: item.kind.label,
+      kind: item.label,
       title: item.title,
       subjectName: item.subjectName,
       subjectColor: item.subjectColor,
       details: item.details,
       dueAt: item.date,
       postedBy: item.postedBy,
-      recordingId: item.fromClass ? null : item.recordingId,
+      recordingId: item.recordingId,
       recordingTitle: item.recordingTitle,
+    ),
+  );
+
+  /// Show something a CR said that is news rather than work.
+  static Future<void> showNotice(
+    BuildContext context, {
+    required ClassPost post,
+  }) => _show(
+    context,
+    ItemDetailSheet._(
+      kind: post.label,
+      title: post.title,
+      subjectName: post.subjectName,
+      subjectColor: post.subjectColor,
+      details: post.body,
+      dueAt: post.dueAt,
+      postedBy: post.author,
+      postedAt: post.createdAt,
     ),
   );
 
@@ -112,12 +136,7 @@ class ItemDetailSheet extends StatelessWidget {
   /// working out when they look at a date.
   static String? _when(DateTime? due) {
     if (due == null) return null;
-    final now = DateTime.now();
-    final days = DateTime(
-      due.year,
-      due.month,
-      due.day,
-    ).difference(DateTime(now.year, now.month, now.day)).inDays;
+    final days = daysFromToday(due);
     return switch (days) {
       0 => 'today',
       1 => 'tomorrow',
@@ -231,7 +250,7 @@ class ItemDetailSheet extends StatelessWidget {
 
               // The whole thing. This is the reason the sheet exists, so it
               // is never truncated and never shortened.
-              Text(
+              LinkedText(
                 title,
                 style: const TextStyle(
                   fontSize: 21,
@@ -262,14 +281,16 @@ class ItemDetailSheet extends StatelessWidget {
                             : AppColors.textSecondary,
                       ),
                       const SizedBox(width: 10),
-                      Text(
-                        '${_date(dueAt!)} · ${_when(dueAt)}',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w800,
-                          color: soon
-                              ? AppColors.inkCoral
-                              : AppColors.textPrimary,
+                      Flexible(
+                        child: Text(
+                          '${_date(dueAt!)} · ${_when(dueAt)}',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: soon
+                                ? AppColors.inkCoral
+                                : AppColors.textPrimary,
+                          ),
                         ),
                       ),
                     ],
@@ -289,7 +310,7 @@ class ItemDetailSheet extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 8),
-                Text(
+                LinkedText(
                   details!.trim(),
                   style: const TextStyle(fontSize: 14.5, height: 1.6),
                 ),
@@ -311,6 +332,7 @@ class ItemDetailSheet extends StatelessWidget {
                     child: Text(
                       postedBy != null
                           ? 'Posted to your class by $postedBy'
+                                '${postedAt == null ? '' : ' · ${agoFrom(postedAt!)}'}'
                           : 'From your lecture · ${recordingTitle ?? ''}',
                       style: TextStyle(
                         fontSize: 12.5,

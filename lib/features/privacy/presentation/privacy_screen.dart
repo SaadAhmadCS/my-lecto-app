@@ -5,6 +5,8 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/ui/motion.dart';
 import '../../../core/telemetry/data_consent.dart';
 import '../../../core/telemetry/telemetry.dart';
+import '../../class_space/data/class_account.dart';
+import '../../class_space/data/class_server.dart';
 import '../../../shared/widgets/page_title.dart';
 import 'sent_data_screen.dart';
 
@@ -25,6 +27,8 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
   DataConsent _consent = const DataConsent();
   bool _loading = true;
   bool _deleting = false;
+  bool _hasClassAccount = false;
+  bool _deletingAccount = false;
 
   @override
   void initState() {
@@ -34,11 +38,69 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
 
   Future<void> _load() async {
     final consent = await DataConsentStore.read();
+    var account = false;
+    try {
+      account = ClassServer.isConfigured && await ClassAccount.exists();
+    } catch (_) {
+      // No way to tell; the row is offered again next time.
+    }
     if (!mounted) return;
     setState(() {
       _consent = consent;
+      _hasClassAccount = account;
       _loading = false;
     });
+  }
+
+  Future<void> _deleteClassAccount() async {
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete your class account?'),
+        content: const Text(
+          'Your name, your place in every subject, any CR role and this '
+          'phone\'s class notifications are deleted from the server.\n\n'
+          'Every lecture on this phone stays, including the ones your class '
+          'shared. Lectures and announcements you shared stay with your class, '
+          'under "A former classmate".\n\n'
+          'You can join again later with a code, as somebody new your CR lets '
+          'in again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep it'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            style: FilledButton.styleFrom(backgroundColor: AppColors.error),
+            child: const Text('Delete my account'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true || !mounted) return;
+
+    setState(() => _deletingAccount = true);
+    String said;
+    var deleted = false;
+    try {
+      await ClassAccount.delete();
+      deleted = true;
+      said = 'Your class account is deleted. Your lectures are all still here.';
+    } on ClassError catch (e) {
+      said = e.message;
+    } catch (_) {
+      said = 'That did not go through. Nothing was deleted; try again.';
+    }
+    if (!mounted) return;
+    setState(() {
+      _deletingAccount = false;
+      if (deleted) _hasClassAccount = false;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(said), duration: const Duration(seconds: 6)),
+    );
   }
 
   Future<void> _set(DataConsent next) async {
@@ -107,7 +169,7 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
               children: [
                 const PageTitle(
                   title: 'What leaves this phone',
-                  subtitle: 'Short answer: your lectures never do',
+                  subtitle: 'Short answer: your recordings never do',
                 ),
                 const SizedBox(height: 18),
 
@@ -231,6 +293,40 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
                   ),
                 ),
 
+                if (_hasClassAccount) ...[
+                  const SizedBox(height: 20),
+                  _Card(
+                    child: ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      onTap: _deletingAccount ? null : _deleteClassAccount,
+                      title: Text(
+                        'Delete my class account',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: _deletingAccount
+                              ? AppColors.textMuted
+                              : AppColors.error,
+                        ),
+                      ),
+                      subtitle: Text(
+                        'Your name and your place in the class. Your lectures '
+                        'stay.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      trailing: _deletingAccount
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : null,
+                    ),
+                  ),
+                ],
+
                 const SizedBox(height: 22),
                 Text(
                   'Lecto is made by one student for his class. Nothing here is '
@@ -251,18 +347,19 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
 
 /// The list that does not change, whatever any toggle says.
 ///
-/// Joining a class is the one thing that shares anything about you — your
-/// name, to your classmates — so it is named here rather than left for
-/// somebody to discover. A list like this is worth nothing the moment one
-/// line of it turns out to be untrue.
+/// And, under it, the things that do leave when somebody chooses to send
+/// them. This used to say notes and tasks were never sent, which stopped being
+/// true when lectures could be shared with the class and sent to a laptop. A
+/// list like this is worth nothing the moment one line of it turns out to be
+/// untrue, and Google Play checks it against what the app does.
 class _NeverCard extends StatelessWidget {
   const _NeverCard();
 
   static const _never = [
-    'Your recordings — the audio never leaves this phone',
-    'Your transcripts and notes',
-    'Your tasks, deadlines and quizzes',
-    'Anything from your class WhatsApp groups',
+    'Your recordings. The audio stays on this phone, and goes only where '
+        'you share it yourself, such as your AI app',
+    'Your notes, transcripts, tasks and quizzes, unless you send them '
+        '(below)',
     'Your email, phone number, contacts or location',
   ];
 
@@ -279,7 +376,7 @@ class _NeverCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'NEVER SENT — NOT EVEN WITH EVERYTHING ON',
+            'NOT SENT, WHATEVER THE SWITCHES BELOW SAY',
             style: TextStyle(
               fontSize: 10.5,
               fontWeight: FontWeight.w900,
@@ -307,9 +404,11 @@ class _NeverCard extends StatelessWidget {
             ),
           const SizedBox(height: 4),
           Text(
-            'If you join your class, your classmates see your name next to '
-            'what you post. Nothing else about you, and none of your '
-            'lectures.',
+            'Only when you choose to: joining a class shows your name to '
+            'your classmates. A lecture you share with your class sends its '
+            'notes, never its audio, with your name on it. Notes you send to '
+            'a laptop are locked with the code on your screen, and cannot be '
+            'opened after 30 minutes.',
             style: TextStyle(
               fontSize: 11.5,
               height: 1.45,

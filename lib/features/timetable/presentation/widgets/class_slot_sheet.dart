@@ -63,6 +63,10 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
 
   bool get _isEditing => widget.existing != null;
 
+  /// The CR's to change, not theirs. All they decide is whether they go to it
+  /// and whether they want reminding.
+  bool get _fromClass => widget.existing?.fromClass ?? false;
+
   @override
   void initState() {
     super.initState();
@@ -125,7 +129,7 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
       initialTime: start ? _start : _end,
       helpText: start ? 'Class starts' : 'Class ends',
     );
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     setState(() {
       if (start) {
         // Keep the class length when moving its start.
@@ -150,7 +154,9 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
 
     try {
       final existing = widget.existing;
-      if (existing == null) {
+      if (existing != null && existing.fromClass) {
+        await _timetable.setRemind(existing.id, _remind);
+      } else if (existing == null) {
         await _timetable.add(
           subjectId: _subjectId!,
           weekdays: _weekdays.toList()..sort(),
@@ -174,6 +180,7 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
       }
       navigator.pop(true);
     } catch (e) {
+      if (!mounted) return;
       setState(() => _isSaving = false);
       messenger.showSnackBar(
         SnackBar(
@@ -222,7 +229,11 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
                 children: [
                   Expanded(
                     child: Text(
-                      _isEditing ? 'Edit class' : 'Add a class',
+                      _fromClass
+                          ? widget.existing!.displayName
+                          : _isEditing
+                          ? 'Edit class'
+                          : 'Add a class',
                       style: theme.textTheme.headlineSmall?.copyWith(
                         fontWeight: FontWeight.w800,
                         letterSpacing: -0.4,
@@ -238,93 +249,98 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
                   shrinkWrap: true,
                   padding: EdgeInsets.zero,
                   children: [
-                    const _Label('Subject'),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final subject in _subjects)
-                          _SubjectChip(
-                            name: subject['name'] as String? ?? 'Untitled',
-                            color: _parseColor(subject['color'] as String?),
-                            selected: subject['id'] == _subjectId,
-                            onTap: () => setState(
-                              () => _subjectId = subject['id'] as String,
+                    if (_fromClass) ...[
+                      _ProvidedByClass(slot: widget.existing!),
+                      const SizedBox(height: 12),
+                    ] else ...[
+                      const _Label('Subject'),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final subject in _subjects)
+                            _SubjectChip(
+                              name: subject['name'] as String? ?? 'Untitled',
+                              color: _parseColor(subject['color'] as String?),
+                              selected: subject['id'] == _subjectId,
+                              onTap: () => setState(
+                                () => _subjectId = subject['id'] as String,
+                              ),
+                            ),
+                          _NewSubjectChip(onTap: _newSubject),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      _Label(_isEditing ? 'Day' : 'Days'),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          for (var day = 1; day <= 7; day++)
+                            _DayToggle(
+                              letter: ClassSlot.weekdayShort[day - 1][0],
+                              label: ClassSlot.weekdayLong[day - 1],
+                              selected: _weekdays.contains(day),
+                              onTap: () => setState(() {
+                                if (_isEditing) {
+                                  // One class, one day: move it.
+                                  _weekdays
+                                    ..clear()
+                                    ..add(day);
+                                } else if (!_weekdays.remove(day)) {
+                                  _weekdays.add(day);
+                                }
+                              }),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      const _Label('Time'),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _TimeBox(
+                              caption: 'Starts',
+                              time: _start,
+                              onTap: () => _pickTime(start: true),
                             ),
                           ),
-                        _NewSubjectChip(onTap: _newSubject),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    _Label(_isEditing ? 'Day' : 'Days'),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        for (var day = 1; day <= 7; day++)
-                          _DayToggle(
-                            letter: ClassSlot.weekdayShort[day - 1][0],
-                            label: ClassSlot.weekdayLong[day - 1],
-                            selected: _weekdays.contains(day),
-                            onTap: () => setState(() {
-                              if (_isEditing) {
-                                // One class, one day: move it.
-                                _weekdays
-                                  ..clear()
-                                  ..add(day);
-                              } else if (!_weekdays.remove(day)) {
-                                _weekdays.add(day);
-                              }
-                            }),
+                          const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 10),
+                            child: Icon(
+                              Icons.arrow_forward_rounded,
+                              size: 18,
+                              color: AppColors.textMuted,
+                            ),
                           ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    const _Label('Time'),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _TimeBox(
-                            caption: 'Starts',
-                            time: _start,
-                            onTap: () => _pickTime(start: true),
+                          Expanded(
+                            child: _TimeBox(
+                              caption: 'Ends',
+                              time: _end,
+                              onTap: () => _pickTime(start: false),
+                            ),
                           ),
-                        ),
-                        const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 10),
-                          child: Icon(
-                            Icons.arrow_forward_rounded,
-                            size: 18,
-                            color: AppColors.textMuted,
-                          ),
-                        ),
-                        Expanded(
-                          child: _TimeBox(
-                            caption: 'Ends',
-                            time: _end,
-                            onTap: () => _pickTime(start: false),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    const _Label('Room'),
-                    TextField(
-                      controller: _room,
-                      textCapitalization: TextCapitalization.characters,
-                      decoration: const InputDecoration(
-                        hintText: 'e.g. G-09 (optional)',
-                        prefixIcon: Icon(Icons.place_outlined),
+                        ],
                       ),
-                    ),
-                    const SizedBox(height: 12),
-                    _SwitchRow(
-                      icon: Icons.science_outlined,
-                      title: 'It\'s a lab',
-                      subtitle:
-                          'Its lectures go in the course\'s own lab folder',
-                      value: _isLab,
-                      onChanged: (v) => setState(() => _isLab = v),
-                    ),
+                      const SizedBox(height: 20),
+                      const _Label('Room'),
+                      TextField(
+                        controller: _room,
+                        textCapitalization: TextCapitalization.characters,
+                        decoration: const InputDecoration(
+                          hintText: 'e.g. G-09 (optional)',
+                          prefixIcon: Icon(Icons.place_outlined),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _SwitchRow(
+                        icon: Icons.science_outlined,
+                        title: 'It\'s a lab',
+                        subtitle:
+                            'Its lectures go in the course\'s own lab folder',
+                        value: _isLab,
+                        onChanged: (v) => setState(() => _isLab = v),
+                      ),
+                    ],
                     _SwitchRow(
                       icon: Icons.notifications_active_outlined,
                       title: 'Remind me to record',
@@ -339,8 +355,16 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
                           style: TextButton.styleFrom(
                             foregroundColor: AppColors.error,
                           ),
-                          icon: const Icon(Icons.delete_outline_rounded),
-                          label: const Text('Delete this class'),
+                          icon: Icon(
+                            _fromClass
+                                ? Icons.visibility_off_outlined
+                                : Icons.delete_outline_rounded,
+                          ),
+                          label: Text(
+                            _fromClass
+                                ? 'I do not go to this one'
+                                : 'Delete this class',
+                          ),
                         ),
                       ),
                   ],
@@ -379,6 +403,57 @@ class _ClassSlotSheetState extends State<ClassSlotSheet> {
     } catch (_) {
       return AppColors.primary;
     }
+  }
+}
+
+/// A class the CR set, shown rather than offered for editing.
+///
+/// The fields used to be here and seemed to work. Then the class was read
+/// again at the next launch and everything they had typed was put back.
+class _ProvidedByClass extends StatelessWidget {
+  const _ProvidedByClass({required this.slot});
+
+  final ClassSlot slot;
+
+  @override
+  Widget build(BuildContext context) {
+    final localizations = MaterialLocalizations.of(context);
+    final use24 = MediaQuery.alwaysUse24HourFormatOf(context);
+    String time(TimeOfDay t) =>
+        localizations.formatTimeOfDay(t, alwaysUse24HourFormat: use24);
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceMuted,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${ClassSlot.weekdayLong[slot.weekday - 1]} · '
+            '${time(slot.start)} – ${time(slot.end)}'
+            '${slot.room == null ? '' : ' · ${slot.room}'}',
+            style: const TextStyle(
+              fontSize: 15.5,
+              fontWeight: FontWeight.w800,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'This comes from your class. If your CR moves it or changes the '
+            'room, it changes here by itself.',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.45,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

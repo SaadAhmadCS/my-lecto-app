@@ -1,27 +1,25 @@
 import 'package:flutter/material.dart';
 
-import '../../../../core/constants/app_constants.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_spacing.dart';
 import '../../../../core/ui/motion.dart';
+import '../../data/services/recorder_news.dart';
 
-/// How long this lecture has been running, and when it was last saved.
+/// How much of this lecture has been recorded, and whether it is being heard.
 ///
 /// The count is the thing a student glances at from across the desk, so it is
-/// large and evenly spaced. Under it, a line fills towards the next automatic
-/// save — the answer to "is this actually recording?".
+/// large and evenly spaced. It is the sound actually recorded: if the
+/// microphone goes, the count stops, and the line under it says why.
 class RecordingTimer extends StatefulWidget {
   final Duration totalDuration;
-  final int chunkIndex;
-  final int completedChunks;
   final bool isPaused;
+  final MicTrouble trouble;
 
   const RecordingTimer({
     super.key,
     required this.totalDuration,
-    required this.chunkIndex,
-    required this.completedChunks,
     this.isPaused = false,
+    this.trouble = MicTrouble.none,
   });
 
   @override
@@ -48,10 +46,31 @@ class _RecordingTimerState extends State<RecordingTimer>
     final minutes = (total.inMinutes % 60).toString().padLeft(2, '0');
     final seconds = (total.inSeconds % 60).toString().padLeft(2, '0');
 
-    final chunkMinutes = AppConstants.defaultChunkDurationMinutes;
-    final intoChunk = total.inSeconds % (chunkMinutes * 60);
-    final toSave = chunkMinutes * 60 - intoChunk;
-    final saved = widget.completedChunks;
+    final lost = !widget.isPaused && widget.trouble == MicTrouble.lost;
+    final stateColor = widget.isPaused
+        ? AppColors.warning
+        : lost
+        ? AppColors.warning
+        : AppColors.recordingRed;
+
+    final (note, noteColor) = widget.isPaused
+        ? ('Nothing is recorded until you resume', AppColors.textTertiaryDark)
+        : switch (widget.trouble) {
+            MicTrouble.lost => (
+              'Can’t hear the lecture: another app has the microphone. '
+                  'Lecto keeps trying.',
+              AppColors.warning,
+            ),
+            MicTrouble.silent => (
+              'Only silence is coming in. In a call? The lecture is not '
+                  'being heard until it ends.',
+              AppColors.warning,
+            ),
+            MicTrouble.none => (
+              'Saved on your phone as it records',
+              AppColors.textTertiaryDark,
+            ),
+          };
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -61,7 +80,7 @@ class _RecordingTimerState extends State<RecordingTimer>
           mainAxisSize: MainAxisSize.min,
           children: [
             FadeTransition(
-              opacity: widget.isPaused
+              opacity: widget.isPaused || lost
                   ? const AlwaysStoppedAnimation(1.0)
                   : Tween<double>(begin: 0.35, end: 1).animate(_pulse),
               child: Container(
@@ -69,22 +88,22 @@ class _RecordingTimerState extends State<RecordingTimer>
                 height: 9,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: widget.isPaused
-                      ? AppColors.warning
-                      : AppColors.recordingRed,
+                  color: stateColor,
                 ),
               ),
             ),
             const SizedBox(width: AppSpacing.sm),
             Text(
-              widget.isPaused ? 'PAUSED' : 'RECORDING',
+              widget.isPaused
+                  ? 'PAUSED'
+                  : lost
+                  ? 'WAITING FOR THE MICROPHONE'
+                  : 'RECORDING',
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w900,
                 letterSpacing: 1.6,
-                color: widget.isPaused
-                    ? AppColors.warning
-                    : AppColors.recordingRed,
+                color: stateColor,
               ),
             ),
           ],
@@ -98,54 +117,27 @@ class _RecordingTimerState extends State<RecordingTimer>
             height: 1,
             fontWeight: FontWeight.w300,
             letterSpacing: 2,
-            color: widget.isPaused
+            color: widget.isPaused || lost
                 ? AppColors.textSecondaryDark
                 : AppColors.textPrimaryDark,
           ),
           child: Text('$hours:$minutes:$seconds'),
         ),
         const SizedBox(height: AppSpacing.base),
-        // Nothing is lost if the phone dies: the part being recorded is
-        // written to disk every few minutes.
         SizedBox(
-          width: 220,
-          child: Column(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(100),
-                child: LinearProgressIndicator(
-                  value: widget.isPaused ? 0 : intoChunk / (chunkMinutes * 60),
-                  minHeight: 3,
-                  backgroundColor: AppColors.darkSurfaceLight,
-                  valueColor: AlwaysStoppedAnimation(
-                    widget.isPaused
-                        ? AppColors.warning
-                        : AppColors.primary.withValues(alpha: 0.8),
-                  ),
-                ),
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              Text(
-                widget.isPaused
-                    ? '$saved part${saved == 1 ? '' : 's'} saved so far'
-                    : saved == 0
-                    ? 'Saves in ${_mins(toSave)}'
-                    : '$saved part${saved == 1 ? '' : 's'} saved · '
-                          'next in ${_mins(toSave)}',
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: AppColors.textTertiaryDark,
-                ),
-              ),
-            ],
+          width: 280,
+          child: Text(
+            note,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.35,
+              fontWeight: FontWeight.w600,
+              color: noteColor,
+            ),
           ),
         ),
       ],
     );
   }
-
-  /// "4 min", or "40s" in the last minute, so it never reads "0 min".
-  static String _mins(int seconds) =>
-      seconds >= 60 ? '${(seconds / 60).ceil()} min' : '${seconds}s';
 }

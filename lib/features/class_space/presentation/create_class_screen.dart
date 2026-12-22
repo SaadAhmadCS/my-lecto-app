@@ -53,7 +53,15 @@ class _CreateClassScreenState extends State<CreateClassScreen> {
         _making = false;
       });
     } on ClassError catch (e) {
+      // The answer can be lost after the class was made. Trying again then
+      // says "you have already created a class", which is a wall with no door
+      // in it unless this goes and looks.
+      final status = await ClassServer.crStatus();
       if (!mounted) return;
+      if (status?.hasClass ?? false) {
+        Navigator.of(context).pop(true);
+        return;
+      }
       setState(() {
         _making = false;
         _error = e.message;
@@ -62,9 +70,16 @@ class _CreateClassScreenState extends State<CreateClassScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: AppColors.background,
-    body: SafeArea(child: _made == null ? _form() : _Made(made: _made!)),
+  Widget build(BuildContext context) => PopScope(
+    // Going back from "BCS-6A exists" still means it exists.
+    canPop: _made == null,
+    onPopInvokedWithResult: (popped, _) {
+      if (!popped) Navigator.of(context).pop(true);
+    },
+    child: Scaffold(
+      backgroundColor: AppColors.background,
+      body: SafeArea(child: _made == null ? _form() : _Made(made: _made!)),
+    ),
   );
 
   Widget _form() => ListView(

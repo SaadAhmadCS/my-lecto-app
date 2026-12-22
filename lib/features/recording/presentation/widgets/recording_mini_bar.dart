@@ -7,6 +7,7 @@ import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
 import '../bloc/recording_bloc.dart';
 import '../bloc/recording_state.dart';
+import '../../data/services/recorder_news.dart';
 
 /// A floating "Recording 12:34" pill shown on every screen but the recorder.
 ///
@@ -35,7 +36,8 @@ class RecordingMiniBar extends StatelessWidget {
           // amplitude sample.
           buildWhen: (previous, current) =>
               previous.runtimeType != current.runtimeType ||
-              _seconds(previous) != _seconds(current),
+              _seconds(previous) != _seconds(current) ||
+              _lost(previous) != _lost(current),
           builder: (context, state) {
             final (duration, paused) = switch (state) {
               RecordingInProgress(:final totalDuration) => (
@@ -45,6 +47,7 @@ class RecordingMiniBar extends StatelessWidget {
               RecordingPaused(:final totalDuration) => (totalDuration, true),
               _ => (null, false),
             };
+            final lost = _lost(state);
             if (duration == null) return const SizedBox.shrink();
 
             final bottomInset = MediaQuery.of(context).padding.bottom;
@@ -62,6 +65,7 @@ class RecordingMiniBar extends StatelessWidget {
                   child: _Pill(
                     duration: duration,
                     paused: paused,
+                    lost: lost,
                     onTap: () => router.push(AppRoutes.record),
                   ),
                 ),
@@ -73,6 +77,9 @@ class RecordingMiniBar extends StatelessWidget {
     );
   }
 
+  static bool _lost(RecordingBlocState state) =>
+      state is RecordingInProgress && state.trouble == MicTrouble.lost;
+
   static int? _seconds(RecordingBlocState state) => switch (state) {
     RecordingInProgress(:final totalDuration) => totalDuration.inSeconds,
     RecordingPaused(:final totalDuration) => totalDuration.inSeconds,
@@ -83,11 +90,15 @@ class RecordingMiniBar extends StatelessWidget {
 class _Pill extends StatelessWidget {
   final Duration duration;
   final bool paused;
+
+  /// The microphone has gone: the clock has stopped, and this says why.
+  final bool lost;
   final VoidCallback onTap;
 
   const _Pill({
     required this.duration,
     required this.paused,
+    required this.lost,
     required this.onTap,
   });
 
@@ -97,6 +108,8 @@ class _Pill extends StatelessWidget {
       button: true,
       label: paused
           ? 'Recording paused. Open the recorder.'
+          : lost
+          ? 'Lecto cannot hear the lecture. Open the recorder.'
           : 'Recording in progress. Open the recorder.',
       // Shadow on an outer box: drawn by Ink it is clipped to a pale square.
       child: Pressable(
@@ -112,7 +125,11 @@ class _Pill extends StatelessWidget {
             ],
           ),
           child: Material(
-            color: paused ? AppColors.navBar : AppColors.primary,
+            color: paused
+                ? AppColors.navBar
+                : lost
+                ? AppColors.warning
+                : AppColors.primary,
             borderRadius: BorderRadius.circular(100),
             child: InkWell(
               onTap: () {
@@ -125,16 +142,23 @@ class _Pill extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    paused
-                        ? const Icon(
-                            Icons.pause_rounded,
+                    paused || lost
+                        ? Icon(
+                            paused
+                                ? Icons.pause_rounded
+                                : Icons.mic_off_rounded,
                             size: 16,
                             color: AppColors.textOnPrimary,
                           )
                         : const _PulsingDot(),
                     const SizedBox(width: 8),
                     Text(
-                      '${paused ? 'Paused' : 'Recording'}  ${_format(duration)}',
+                      '${paused
+                          ? 'Paused'
+                          : lost
+                          ? 'Mic busy'
+                          : 'Recording'}  '
+                      '${_format(duration)}',
                       style: const TextStyle(
                         color: AppColors.textOnPrimary,
                         fontSize: 13.5,

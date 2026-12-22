@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -22,8 +24,9 @@ class AudioMergeService {
   /// Merge [chunkPaths] in order and return the single file.
   ///
   /// Returns null when merging is unavailable or fails — callers fall back to
-  /// sharing the chunks themselves. A single chunk needs no merging and is
-  /// returned as-is.
+  /// sharing the chunks themselves. A single .m4a needs no merging and is
+  /// returned as-is; a single part still in the form it was recorded in is
+  /// copied into an .m4a, which every AI app takes.
   static Future<File?> mergeForSharing({
     required String recordingId,
     required List<String> chunkPaths,
@@ -34,7 +37,9 @@ class AudioMergeService {
     }
 
     if (existing.isEmpty) return null;
-    if (existing.length == 1) return File(existing.first);
+    if (existing.length == 1 && !existing.first.endsWith('.aac')) {
+      return File(existing.first);
+    }
 
     try {
       final output = await _outputFile(recordingId, existing);
@@ -45,14 +50,24 @@ class AudioMergeService {
         return output;
       }
 
-      final merged = await _channel.invokeMethod<String>('mergeChunks', {
+      // Written under another name until it is whole. Android may close the
+      // app half way through, and half a lecture under the real name would be
+      // found next time, taken for a finished one, and sent.
+      final unfinished = File('${output.path}.part');
+      final reply = await _channel.invokeMethod<Object?>('mergeChunks', {
         'inputs': existing,
-        'output': output.path,
+        'output': unfinished.path,
       });
+      // A part that could not be read is left out rather than losing the
+      // lecture; the player leaves it out the same way.
+      if (reply case {'skipped': final int skipped} when skipped > 0) {
+        debugPrint('AudioMerge: $skipped unreadable part(s) left out');
+      }
 
-      if (merged == null) return null;
-      final file = File(merged);
-      if (!await file.exists() || await file.length() == 0) return null;
+      if (!await unfinished.exists() || await unfinished.length() == 0) {
+        return null;
+      }
+      final file = await unfinished.rename(output.path);
 
       debugPrint(
         'AudioMerge: ${existing.length} chunks -> '
@@ -128,7 +143,9 @@ class AudioMergeService {
   /// Output path keyed to the exact chunks merged.
   ///
   /// A lecture that gained a chunk since the last merge gets a different name,
-  /// so a stale file is never shared.
+  /// so a stale file is never shared. The name has to come out the same every
+  /// time the app runs, or the same lecture is joined again on each share and
+  /// every copy is left behind.
   static Future<File> _outputFile(
     String recordingId,
     List<String> chunkPaths,
@@ -136,9 +153,10 @@ class AudioMergeService {
     final dir = await _cacheDir();
     if (!await dir.exists()) await dir.create(recursive: true);
 
-    final signature = Object.hashAll(
-      chunkPaths,
-    ).toUnsigned(32).toRadixString(16);
+    final signature = sha1
+        .convert(utf8.encode(chunkPaths.join('\n')))
+        .toString()
+        .substring(0, 12);
 
     return File('${dir.path}/${recordingId}_$signature.m4a');
   }

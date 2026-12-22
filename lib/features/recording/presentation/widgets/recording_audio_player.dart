@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_spacing.dart';
+import '../../data/services/audio_files.dart';
 
 /// Lets the notes send the player to a moment — "listen to where this was
 /// said" — so an announcement can be checked against the recording.
@@ -24,9 +25,10 @@ class AudioJump {
   }
 }
 
-/// Playback bar for a recording's audio chunks stored on this device
-/// (ORG-012). Chunks play back to back with one seek bar across the whole
-/// recording. Renders nothing if the audio isn't on this device.
+/// Playback bar for a recording's audio parts stored on this device
+/// (ORG-012). Parts play back to back with one seek bar across the whole
+/// recording. A part that will not play is left out rather than hiding the
+/// rest. Renders nothing if no audio is on this device.
 class RecordingAudioPlayerBar extends StatefulWidget {
   final String recordingId;
   final AudioJump? jump;
@@ -50,8 +52,6 @@ class _RecordingAudioPlayerBarState extends State<RecordingAudioPlayerBar> {
   Duration _total = Duration.zero;
   bool _ready = false;
   double? _dragValueMs;
-
-  static final _chunkFilePattern = RegExp(r'^chunk_\d{3}\.m4a$');
 
   @override
   void initState() {
@@ -84,32 +84,33 @@ class _RecordingAudioPlayerBarState extends State<RecordingAudioPlayerBar> {
       final dir = Directory('${docsDir.path}/recordings/${widget.recordingId}');
       if (!await dir.exists()) return;
 
-      final files = await dir
-          .list()
-          .where(
-            (e) =>
-                e is File &&
-                _chunkFilePattern.hasMatch(e.uri.pathSegments.last),
-          )
-          .cast<File>()
-          .toList();
-      if (files.isEmpty) return;
-      files.sort(
-        (a, b) => a.path.compareTo(b.path),
-      ); // chunk_000, chunk_001, ...
-
-      // Per-chunk durations, needed to map the seek bar across chunks
-      final offsets = <Duration>[];
-      var total = Duration.zero;
-      for (final file in files) {
-        final probe = AudioPlayer();
-        try {
-          offsets.add(total);
-          total += await probe.setFilePath(file.path) ?? Duration.zero;
-        } finally {
-          await probe.dispose();
+      // One file per part: the .m4a when there is one, otherwise the part
+      // as it was recorded.
+      final byIndex = <int, File>{};
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        final index = AudioFiles.indexOf(entity.path);
+        if (index == null) continue;
+        final other = byIndex[index];
+        if (other == null || AudioFiles.isRaw(other.path)) {
+          byIndex[index] = entity;
         }
       }
+      if (byIndex.isEmpty) return;
+
+      // How long each lasts, to map the seek bar across them.
+      final files = <File>[];
+      final offsets = <Duration>[];
+      var total = Duration.zero;
+      for (final index in byIndex.keys.toList()..sort()) {
+        final file = byIndex[index]!;
+        final length = await _lengthOf(file);
+        if (length == null || length <= Duration.zero) continue;
+        files.add(file);
+        offsets.add(total);
+        total += length;
+      }
+      if (files.isEmpty) return;
 
       await _player.setAudioSource(
         ConcatenatingAudioSource(
@@ -131,6 +132,21 @@ class _RecordingAudioPlayerBarState extends State<RecordingAudioPlayerBar> {
     } catch (e) {
       // Unplayable or missing audio — keep the bar hidden
       debugPrint('RecordingAudioPlayerBar: could not load audio: $e');
+    }
+  }
+
+  /// Null when the part will not play.
+  static Future<Duration?> _lengthOf(File file) async {
+    // A player cannot always say how long plain AAC is; the file can.
+    if (AudioFiles.isRaw(file.path)) return AudioFiles.lengthOfRaw(file);
+    final probe = AudioPlayer();
+    try {
+      return await probe.setFilePath(file.path);
+    } catch (e) {
+      debugPrint('RecordingAudioPlayerBar: ${file.path} will not play: $e');
+      return null;
+    } finally {
+      await probe.dispose();
     }
   }
 

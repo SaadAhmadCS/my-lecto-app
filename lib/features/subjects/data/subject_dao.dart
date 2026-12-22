@@ -1,5 +1,6 @@
 import 'package:uuid/uuid.dart';
 
+import '../../../core/utils/local_changes.dart';
 import '../../recording/data/local/recording_database.dart';
 import 'lab_subjects.dart';
 
@@ -11,16 +12,21 @@ import 'lab_subjects.dart';
 class SubjectDao {
   static const _uuid = Uuid();
 
-  /// Every subject, each with how many recordings it holds.
+  /// This semester's subjects, each with how many recordings it holds.
   ///
   /// Unsorted sorts last: it is a fallback, not a real subject. A lab sorts
   /// straight after its theory course.
-  Future<List<Map<String, dynamic>>> listSubjects() async {
+  ///
+  /// [past] adds the subjects of semesters that are over. Only the Subjects
+  /// screen and moving a lecture want those; everything a student picks from
+  /// day to day — recording, the timetable, exam prep — is this semester.
+  Future<List<Map<String, dynamic>>> listSubjects({bool past = false}) async {
     final db = await RecordingDatabase.database;
 
     final rows = await db.rawQuery(
       '''
       SELECT s.id, s.name, s.color, s.created_at, s.lab_of, s.teacher,
+             s.class_subject_id, s.ended_as, s.ended_at,
              COUNT(r.id) AS recording_count,
              MAX(r.created_at) AS last_recorded_at,
              COALESCE(SUM(r.total_duration_ms), 0) AS total_ms,
@@ -31,6 +37,7 @@ class SubjectDao {
       FROM subjects s
       LEFT JOIN subjects p ON p.id = s.lab_of
       LEFT JOIN recordings r ON r.subject_id = s.id
+      ${past ? '' : 'WHERE s.ended_as IS NULL'}
       GROUP BY s.id
       ORDER BY (s.id = ?) ASC,
                COALESCE(p.name, s.name) COLLATE NOCASE ASC,
@@ -48,6 +55,7 @@ class SubjectDao {
     final rows = await db.rawQuery(
       '''
       SELECT s.id, s.name, s.color, s.created_at, s.lab_of, s.teacher,
+             s.class_subject_id, s.ended_as, s.ended_at,
              COUNT(r.id) AS recording_count,
              MAX(r.created_at) AS last_recorded_at,
              COALESCE(SUM(r.total_duration_ms), 0) AS total_ms,
@@ -85,6 +93,7 @@ class SubjectDao {
       'created_at': now,
       'updated_at': now,
     });
+    LocalChanges.bump();
 
     return {
       'id': id,
@@ -162,6 +171,7 @@ class SubjectDao {
         whereArgs: [id],
       );
     });
+    LocalChanges.bump();
   }
 
   static String? _clean(String? text) {
@@ -198,6 +208,7 @@ class SubjectDao {
       );
       await txn.delete('subjects', where: 'id = ?', whereArgs: [id]);
     });
+    LocalChanges.bump();
   }
 
   static Map<String, dynamic> _toApiShape(Map<String, Object?> row) => {
@@ -207,6 +218,11 @@ class SubjectDao {
     'teacher': row['teacher'],
     // The theory course this lab belongs to, if it is one.
     'labOf': row['lab_of'],
+    // The class's subject this folder is filled by, if it is one of those.
+    'classSubjectId': row['class_subject_id'],
+    // The semester it was filed away with, once that semester is over.
+    'endedAs': row['ended_as'],
+    'endedAt': row['ended_at'],
     'isLab':
         row['lab_of'] != null ||
         LabSubjects.soundsLikeLab(row['name'] as String? ?? ''),

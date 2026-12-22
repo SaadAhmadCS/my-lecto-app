@@ -1,16 +1,14 @@
-// ignore_for_file: prefer_initializing_formals
 import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-
-import '../../../../core/telemetry/telemetry.dart';
-import '../../../../core/telemetry/telemetry_events.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../../core/errors/error_messages.dart';
 import '../../../../core/permissions/permission_service.dart';
+import '../../../../core/telemetry/telemetry.dart';
+import '../../../../core/telemetry/telemetry_events.dart';
 import '../../data/local/recording_dao.dart';
 import '../../data/services/audio_recorder_service.dart';
 import '../../data/services/photo_capture_service.dart';
@@ -18,35 +16,45 @@ import '../../data/services/storage_monitor_service.dart';
 import 'recording_event.dart';
 import 'recording_state.dart';
 
-/// Recording BLoC — orchestrates the full recording experience.
+/// Recording BLoC: one recording at a time, for the whole app.
 ///
 /// Coordinates between:
-/// - [AudioRecorderService] for actual audio capture
-/// - [StorageMonitorService] for storage tracking
-/// - [PhotoCaptureService] for board/formula photos
-/// - [PermissionService] for runtime permissions
-/// - [RecordingDao] for local persistence (crash recovery)
-///
-/// A recording uses one on-device UUID everywhere (local files, local DB,
-/// backend), so a recording started offline syncs under the same ID later.
+/// - [AudioRecorderService] for the sound itself
+/// - [StorageMonitorService] for the room left
+/// - [PhotoCaptureService] for photos of the board
+/// - [PermissionService] for the microphone
+/// - [RecordingDao], where a recording is written down from its first second,
+///   so that one cut off by a dead phone is found again at the next start.
 class RecordingBloc extends Bloc<RecordingBlocEvent, RecordingBlocState> {
-  final AudioRecorderService _recorderService;
-  final StorageMonitorService _storageMonitor;
-  final PhotoCaptureService _photoService;
-  final PermissionService _permissionService;
-  final RecordingDao _recordingDao;
-  final Uuid _uuid = const Uuid();
+  final AudioRecorderService _recorder;
+  final StorageMonitorService _storage;
+  final PhotoCaptureService _photos;
+  final PermissionService _permissions;
+  final RecordingDao _dao;
+  final String Function() _newId;
 
-  StreamSubscription<RecordingEvent>? _recorderSub;
+  StreamSubscription<RecorderNews>? _newsSub;
   StreamSubscription<StorageStatus>? _storageSub;
 
-  // Track state for rebuilding after internal events
-  String? _recordingId;
-  int _completedChunks = 0;
-  int _reportedChunkDurationMs = 0;
-  String _currentTitle = '';
-  bool _isNearMaxDuration = false;
-  bool _stoppedAtMaxDuration = false;
+  // The recording under way. Kept here rather than read back from the state,
+  // which is a different class while paused or saving.
+  String? _id;
+  String _subjectId = '';
+  String _title = '';
+  bool _listed = false;
+  bool _paused = false;
+  bool _stopping = false;
+  Duration _total = Duration.zero;
+  int _partIndex = 0;
+  double _level = 0;
+  MicTrouble _trouble = MicTrouble.none;
+  int _storageMB = -1;
+  bool _storageLow = false;
+  String? _roomLeft;
+  bool _nearLimit = false;
+  StopReason? _stopReason;
+  final Set<int> _savedParts = {};
+  List<CapturedPhoto> _photoList = const [];
 
   RecordingBloc({
     required AudioRecorderService recorderService,
@@ -54,25 +62,31 @@ class RecordingBloc extends Bloc<RecordingBlocEvent, RecordingBlocState> {
     required PhotoCaptureService photoService,
     required PermissionService permissionService,
     required RecordingDao recordingDao,
-  }) : _recorderService = recorderService,
-       _storageMonitor = storageMonitor,
-       _photoService = photoService,
-       _permissionService = permissionService,
-       _recordingDao = recordingDao,
+    String Function()? newId,
+  }) : _recorder = recorderService,
+       _storage = storageMonitor,
+       _photos = photoService,
+       _permissions = permissionService,
+       _dao = recordingDao,
+       _newId = newId ?? const Uuid().v4,
        super(const RecordingIdle()) {
-    on<StartRecordingEvent>(_onStartRecording);
-    on<PauseRecordingEvent>(_onPauseRecording);
-    on<ResumeRecordingEvent>(_onResumeRecording);
-    on<StopRecordingEvent>(_onStopRecording);
+    on<StartRecordingEvent>(_onStart);
+    on<PauseRecordingEvent>(_onPause);
+    on<ResumeRecordingEvent>(_onResume);
+    on<StopRecordingEvent>(_onStop);
     on<CapturePhotoEvent>(_onCapturePhoto);
-    on<AmplitudeUpdatedEvent>(_onAmplitudeUpdated);
-    on<DurationTickEvent>(_onDurationTick);
-    on<ChunkCompletedBlocEvent>(_onChunkCompleted);
-    on<StorageStatusChangedEvent>(_onStorageStatusChanged);
-    on<MaxDurationWarningBlocEvent>(_onMaxDurationWarning);
-    on<RecordingErrorOccurredEvent>(_onError);
+    on<RecorderNewsEvent>(_onNews);
+    on<StorageStatusChangedEvent>(_onStorage);
     on<ResetRecordingEvent>(_onReset);
+    _newsSub = _recorder.news.listen((news) => add(RecorderNewsEvent(news)));
   }
+
+  /// Whether a session is under way, paused, starting or being saved.
+  bool get isActive =>
+      state is RecordingInProgress ||
+      state is RecordingPaused ||
+      state is RecordingSaving ||
+      state is RecordingRequestingPermissions;
 
   void _onReset(ResetRecordingEvent event, Emitter<RecordingBlocState> emit) {
     if (state is RecordingCompleted || state is RecordingError) {
@@ -80,93 +94,82 @@ class RecordingBloc extends Bloc<RecordingBlocEvent, RecordingBlocState> {
     }
   }
 
-  /// Whether a session is under way, paused or not.
-  bool get isActive =>
-      state is RecordingInProgress ||
-      state is RecordingPaused ||
-      state is RecordingRequestingPermissions;
-
-  Future<void> _onStartRecording(
+  Future<void> _onStart(
     StartRecordingEvent event,
     Emitter<RecordingBlocState> emit,
   ) async {
-    // Request permissions first
+    // A second tap, or a reminder tapped mid-lecture: the first recording
+    // goes on, and nothing is started over it.
+    if (isActive) return;
     emit(const RecordingRequestingPermissions());
 
-    final hasMic = await _permissionService.requestMicrophone();
-    if (!hasMic) {
+    if (!await _permissions.requestMicrophone()) {
       emit(
         const RecordingError(
-          message: 'Microphone permission is required to record lectures.',
-          canRetry: true,
+          message:
+              'Lecto needs the microphone to record. Allow it in the phone’s '
+              'settings, under Permissions → Microphone.',
+          fixInSettings: true,
         ),
       );
       return;
     }
 
-    // Generate recording ID and title
-    final recordingId = _uuid.v4();
-    _currentTitle =
+    final id = _newId();
+    final now = DateTime.now();
+    _id = id;
+    _subjectId = event.subjectId;
+    _title =
         event.title ??
-        'Recording ${DateTime.now().day}/${DateTime.now().month} '
-            '${DateTime.now().hour}:${DateTime.now().minute.toString().padLeft(2, '0')}';
+        'Recording ${now.day}/${now.month} '
+            '${now.hour}:${now.minute.toString().padLeft(2, '0')}';
+    _paused = false;
+    _total = Duration.zero;
+    _partIndex = 0;
+    _level = 0;
+    _trouble = MicTrouble.none;
+    _nearLimit = false;
+    _stopReason = null;
+    _savedParts.clear();
+    _photoList = const [];
+    _photos.reset();
 
-    // Reset state
-    _recordingId = recordingId;
-    _completedChunks = 0;
-    _reportedChunkDurationMs = 0;
-    _isNearMaxDuration = false;
-    _stoppedAtMaxDuration = false;
-    _photoService.reset();
-
-    // Persist recording to local DB (crash recovery)
+    // Written down before the first second, so a recording cut off by a dead
+    // phone is found and finished at the next start.
+    _listed = false;
     try {
-      await _recordingDao.insertRecording(
-        id: recordingId,
-        subjectId: event.subjectId,
-        title: _currentTitle,
-      );
+      await _dao.insertRecording(id: id, subjectId: _subjectId, title: _title);
+      _listed = true;
     } catch (e) {
-      debugPrint('RecordingBloc: Failed to persist recording locally: $e');
+      // Tried again at the end. The sound matters more than the list.
+      debugPrint('RecordingBloc: could not write the recording down: $e');
     }
 
-    // Listen to recorder events
-    _recorderSub?.cancel();
-    _recorderSub = _recorderService.events.listen(_handleRecorderEvent);
-
-    // Listen to storage events
-    _storageSub?.cancel();
-    _storageMonitor.startMonitoring();
-    _storageSub = _storageMonitor.statusStream.listen((status) {
-      add(
-        StorageStatusChangedEvent(
-          availableMB: status.availableMB,
-          isLow: status.isLow,
-        ),
-      );
-    });
-
     try {
-      await _recorderService.startRecording(recordingId);
+      await _recorder.startRecording(id, title: _title);
     } catch (e) {
-      emit(
-        RecordingError(
-          message: ErrorMessages.from(e, action: 'start recording'),
-          canRetry: true,
-        ),
-      );
-      return;
-    }
-
-    // startRecording reports permission/storage failures via an error event
-    if (!_recorderService.isRecording) {
+      if (_listed) {
+        try {
+          await _dao.deleteRecording(id);
+        } catch (_) {
+          // Left as an empty recording; the next start tidies it away.
+        }
+      }
+      _id = null;
       unawaited(
         Telemetry.i.record(Ev.recordingFailed, {'reason': 'did_not_start'}),
       );
+      emit(
+        e is RecorderException
+            ? RecordingError(message: e.message, fixInSettings: e.permission)
+            : RecordingError(
+                message: ErrorMessages.from(e, action: 'start recording'),
+              ),
+      );
       return;
     }
 
-    emit(RecordingInProgress(recordingId: recordingId));
+    emit(_live());
     unawaited(
       Telemetry.i.record(Ev.recordingStarted, {
         // An unfiled recording is the one that later has no subject to sort
@@ -176,174 +179,179 @@ class RecordingBloc extends Bloc<RecordingBlocEvent, RecordingBlocState> {
       }),
     );
 
-    // The monitor's first reading usually lands before this state exists and
-    // is dropped, which left the bar at "Unknown" until the next poll 30s on.
-    final storage = await _storageMonitor.checkStorage();
-    add(
-      StorageStatusChangedEvent(
-        availableMB: storage.availableMB,
-        isLow: storage.isLow,
+    await _storageSub?.cancel();
+    _storageSub = _storage.statusStream.listen(
+      (status) => add(
+        StorageStatusChangedEvent(
+          availableMB: status.availableMB,
+          isLow: status.isLow,
+          roomLeft: status.roomLeft,
+        ),
       ),
     );
+    _storage.startMonitoring();
   }
 
-  Future<void> _onPauseRecording(
+  Future<void> _onPause(
     PauseRecordingEvent event,
     Emitter<RecordingBlocState> emit,
   ) async {
-    if (state is! RecordingInProgress) return;
-    final current = state as RecordingInProgress;
-
-    await _recorderService.pauseRecording();
-
-    emit(
-      RecordingPaused(
-        recordingId: current.recordingId,
-        totalDuration: current.totalDuration,
-        completedChunks: _completedChunks,
-        photos: current.photos,
-        availableStorageMB: current.availableStorageMB,
-      ),
-    );
+    if (state is! RecordingInProgress || _stopping) return;
+    _paused = true;
+    emit(_live());
+    await _recorder.pauseRecording();
   }
 
-  Future<void> _onResumeRecording(
+  Future<void> _onResume(
     ResumeRecordingEvent event,
     Emitter<RecordingBlocState> emit,
   ) async {
-    if (state is! RecordingPaused) return;
-    final current = state as RecordingPaused;
-
-    await _recorderService.resumeRecording();
-
-    emit(
-      RecordingInProgress(
-        recordingId: current.recordingId,
-        totalDuration: current.totalDuration,
-        completedChunks: current.completedChunks,
-        photos: current.photos,
-        availableStorageMB: current.availableStorageMB,
-        isNearMaxDuration: _isNearMaxDuration,
-      ),
-    );
+    if (state is! RecordingPaused || _stopping) return;
+    _paused = false;
+    emit(_live());
+    await _recorder.resumeRecording();
   }
 
-  Future<void> _onStopRecording(
+  Future<void> _onStop(
     StopRecordingEvent event,
     Emitter<RecordingBlocState> emit,
   ) async {
-    if (_getCurrentRecordingId() == null) return;
-    // Stop can arrive twice — the Stop button and the 8-hour limit, or a
-    // double tap — and the second must not run the stop flow again.
-    if (_isStopping) return;
-    _isStopping = true;
+    final id = _id;
+    // Stop can arrive twice (the Stop button and the 8-hour limit, or a
+    // double tap) and the second must not run any of this again.
+    if (id == null || _stopping) return;
+    if (state is! RecordingInProgress && state is! RecordingPaused) return;
+    _stopping = true;
     try {
-      await _stop(emit);
+      emit(RecordingSaving(recordingId: id, totalDuration: _total));
+      final result = await _recorder.stopRecording(keep: _keep);
+
+      _storage.stopMonitoring();
+      await _storageSub?.cancel();
+      _storageSub = null;
+      _id = null;
+
+      if (result == null) {
+        unawaited(
+          Telemetry.i.record(Ev.recordingFailed, {
+            'reason': 'no_result_on_stop',
+          }),
+        );
+        emit(const RecordingIdle());
+        return;
+      }
+
+      unawaited(
+        Telemetry.i.record(Ev.recordingStopped, {
+          'seconds': result.totalDuration.inSeconds,
+          'chunks': result.totalChunks,
+          if (_stopReason != null) 'reason': _stopReason!.name,
+        }),
+      );
+
+      if (result.parts.isEmpty && _photoList.isEmpty) {
+        try {
+          await _dao.deleteRecording(id);
+        } catch (_) {
+          // An empty recording in the list is untidy, not harmful.
+        }
+        emit(
+          const RecordingError(
+            message:
+                'Nothing was recorded: the microphone gave no sound. If you '
+                'were in a call or another app was recording, try again now.',
+          ),
+        );
+        return;
+      }
+
+      emit(
+        RecordingCompleted(
+          recordingId: id,
+          totalDuration: result.totalDuration,
+          totalChunks: result.totalChunks,
+          totalPhotos: _photoList.length,
+          recordingPath: result.recordingPath,
+          stopReason: _stopReason,
+          listed: _listed,
+        ),
+      );
     } finally {
-      _isStopping = false;
+      _stopping = false;
     }
   }
 
-  bool _isStopping = false;
-
-  Future<void> _stop(Emitter<RecordingBlocState> emit) async {
-    // Stop recording — this saves the final chunk file
-    final result = await _recorderService.stopRecording();
-
-    // IMPORTANT: Give a brief moment for the final ChunkCompletedEvent
-    // to propagate through the stream before we cancel subscriptions
-    await Future<void>.delayed(const Duration(milliseconds: 100));
-
-    _storageMonitor.stopMonitoring();
-    _recorderSub?.cancel();
-    _storageSub?.cancel();
-
-    if (result == null) {
-      unawaited(
-        Telemetry.i.record(Ev.recordingFailed, {'reason': 'no_result_on_stop'}),
-      );
-      emit(const RecordingIdle());
-      return;
-    }
-
-    final durationMs = result.totalDuration.inMilliseconds;
-    unawaited(
-      Telemetry.i.record(Ev.recordingStopped, {
-        'seconds': result.totalDuration.inSeconds,
-        'chunks': result.totalChunks,
-      }),
-    );
-
-    // If the final chunk wasn't picked up by the stream listener,
-    // enqueue it manually.
-    if (_completedChunks < result.totalChunks) {
-      // The final chunk file path follows the naming pattern from AudioRecorderService
-      final lastChunkIndex = result.totalChunks - 1;
-      final chunkFileName =
-          'chunk_${lastChunkIndex.toString().padLeft(3, '0')}.m4a';
-      final chunkPath = '${result.recordingPath}/$chunkFileName';
-
-      final file = File(chunkPath);
-      if (await file.exists()) {
-        debugPrint(
-          'RecordingBloc: Manually enqueuing final chunk $lastChunkIndex',
-        );
-        _completedChunks++;
-        await _saveChunk(
-          recordingId: result.recordingId,
-          chunkIndex: lastChunkIndex,
-          filePath: chunkPath,
-          durationMs: (durationMs - _reportedChunkDurationMs).clamp(
-            0,
-            durationMs,
-          ),
-          sizeBytes: await file.length(),
-        );
-      }
-    }
-
-    // Update local DB with final status
+  /// Write the finished recording down. Runs while Android still has to keep
+  /// the app alive for it.
+  ///
+  /// When it cannot, the recording keeps saying "recording", and the next
+  /// start of the app finishes it from the files, which are safe either way.
+  Future<void> _keep(RecordingResult result) async {
     try {
-      await _recordingDao.updateRecording(
+      if (!_listed) {
+        await _dao.insertRecording(
+          id: result.recordingId,
+          subjectId: _subjectId,
+          title: _title,
+        );
+        _listed = true;
+      }
+      for (final part in result.parts) {
+        if (_savedParts.contains(part.index)) continue;
+        await _savePart(result.recordingId, part);
+      }
+      await _dao.updateRecording(
         id: result.recordingId,
         status: 'completed',
-        totalDurationMs: durationMs,
+        totalDurationMs: result.totalDuration.inMilliseconds,
       );
     } catch (e) {
-      debugPrint('RecordingBloc: Failed to update recording in DB: $e');
+      debugPrint('RecordingBloc: could not finish writing it down: $e');
+      _listed = false;
     }
+  }
 
-    emit(
-      RecordingCompleted(
-        recordingId: result.recordingId,
-        totalDuration: result.totalDuration,
-        totalChunks: result.totalChunks,
-        totalPhotos: _photoService.photos.length,
-        recordingPath: result.recordingPath,
-        stoppedAtMaxDuration: _stoppedAtMaxDuration,
-      ),
+  Future<void> _savePart(String recordingId, SavedPart part) async {
+    await _dao.insertChunk(
+      id: const Uuid().v4(),
+      recordingId: recordingId,
+      sequenceNumber: part.index,
+      filePath: part.path,
+      durationMs: part.length.inMilliseconds,
+      sizeBytes: part.bytes,
     );
+    _savedParts.add(part.index);
   }
 
   Future<void> _onCapturePhoto(
     CapturePhotoEvent event,
     Emitter<RecordingBlocState> emit,
   ) async {
-    if (state is! RecordingInProgress) return;
-    final current = state as RecordingInProgress;
+    // The camera can still be open when the recording is stopped: the photo
+    // belongs to it all the same.
+    final id =
+        _id ??
+        switch (state) {
+          RecordingSaving(:final recordingId) => recordingId,
+          RecordingCompleted(:final recordingId) => recordingId,
+          _ => null,
+        };
+    if (id == null) return;
 
     try {
-      final photo = await _photoService.registerPhoto(
+      final photo = await _photos.registerPhoto(
         sourceFilePath: event.photoFilePath,
-        recordingId: current.recordingId,
-        timestampInRecording: current.totalDuration,
-        currentChunkIndex: current.chunkIndex,
+        recordingId: id,
+        timestampInRecording: _total,
+        currentChunkIndex: _partIndex,
       );
+      _photoList = [..._photoList, photo];
 
-      // Photos stay on-device (upload_status = pending) until the backend
-      // has a photo endpoint; uploading them now only blocks the sync queue.
+      // Written down first, then the camera's copy goes. The other way round,
+      // Android stopping the app in between left a photo in the lecture's
+      // folder that the lecture did not know it had.
       try {
-        await _recordingDao.insertPhoto(
+        await _dao.insertPhoto(
           id: photo.id,
           recordingId: photo.recordingId,
           chunkIndex: photo.chunkIndex,
@@ -352,184 +360,106 @@ class RecordingBloc extends Bloc<RecordingBlocEvent, RecordingBlocState> {
           sizeBytes: photo.sizeBytes,
         );
       } catch (e) {
-        debugPrint('RecordingBloc: Failed to persist photo: $e');
+        debugPrint('RecordingBloc: could not write the photo down: $e');
       }
 
-      emit(current.copyWith(photos: [...current.photos, photo]));
+      // The camera's own copy is in the cache; ours is with the lecture.
+      try {
+        await File(event.photoFilePath).delete();
+      } catch (_) {
+        // The cache is cleared by Android in time anyway.
+      }
+
+      if (state is RecordingInProgress || state is RecordingPaused) {
+        emit(_live());
+      }
     } catch (e) {
-      // Don't interrupt recording for a photo error
-      debugPrint('RecordingBloc: Photo capture error: $e');
+      // A photo that failed must never interrupt the recording.
+      debugPrint('RecordingBloc: photo not kept: $e');
     }
   }
 
-  void _onAmplitudeUpdated(
-    AmplitudeUpdatedEvent event,
-    Emitter<RecordingBlocState> emit,
-  ) {
-    if (state is! RecordingInProgress) return;
-    final current = state as RecordingInProgress;
-    emit(current.copyWith(amplitude: event.amplitude));
-  }
-
-  void _onDurationTick(
-    DurationTickEvent event,
-    Emitter<RecordingBlocState> emit,
-  ) {
-    if (state is! RecordingInProgress) return;
-    final current = state as RecordingInProgress;
-    emit(
-      current.copyWith(
-        totalDuration: event.totalDuration,
-        chunkDuration: event.chunkDuration,
-        chunkIndex: event.chunkIndex,
-      ),
-    );
-  }
-
-  Future<void> _onChunkCompleted(
-    ChunkCompletedBlocEvent event,
+  Future<void> _onNews(
+    RecorderNewsEvent event,
     Emitter<RecordingBlocState> emit,
   ) async {
-    // Handle chunks whatever the UI state — the final chunk arrives while
-    // paused when the user stops from a paused recording.
-    final recordingId = _recordingId;
-    if (recordingId == null) return;
-
-    _completedChunks++;
-    await _saveChunk(
-      recordingId: recordingId,
-      chunkIndex: event.chunkIndex,
-      filePath: event.filePath,
-      durationMs: event.durationMs,
-      sizeBytes: event.sizeBytes,
-    );
-
-    if (state is RecordingInProgress) {
-      emit(
-        (state as RecordingInProgress).copyWith(
-          completedChunks: _completedChunks,
-        ),
-      );
+    final id = _id;
+    switch (event.news) {
+      case LevelNews(:final level):
+        _level = level;
+      case TimeNews(:final total, :final partIndex):
+        _total = total;
+        _partIndex = partIndex;
+      case PartNews(:final part):
+        if (id == null) return;
+        try {
+          await _savePart(id, part);
+        } catch (e) {
+          // Tried again when the recording stops.
+          debugPrint('RecordingBloc: could not write part ${part.index}: $e');
+        }
+      case TroubleNews(:final trouble):
+        _trouble = trouble;
+        if (trouble == MicTrouble.lost) {
+          unawaited(Telemetry.i.record(Ev.recordingInterrupted));
+        }
+      case NearLimitNews():
+        _nearLimit = true;
+      case MustStopNews(:final reason):
+        _stopReason = reason;
+        add(const StopRecordingEvent());
+        return;
+    }
+    if (state is RecordingInProgress || state is RecordingPaused) {
+      emit(_live());
     }
   }
 
-  /// Persist a finished chunk locally and enqueue it for upload.
-  Future<void> _saveChunk({
-    required String recordingId,
-    required int chunkIndex,
-    required String filePath,
-    required int durationMs,
-    required int sizeBytes,
-  }) async {
-    _reportedChunkDurationMs += durationMs;
-
-    try {
-      await _recordingDao.insertChunk(
-        id: _uuid.v4(),
-        recordingId: recordingId,
-        sequenceNumber: chunkIndex,
-        filePath: filePath,
-        durationMs: durationMs,
-        sizeBytes: sizeBytes,
-      );
-    } catch (e) {
-      debugPrint('RecordingBloc: Failed to persist chunk: $e');
-    }
-  }
-
-  void _onStorageStatusChanged(
+  void _onStorage(
     StorageStatusChangedEvent event,
     Emitter<RecordingBlocState> emit,
   ) {
-    if (state is! RecordingInProgress) return;
-    final current = state as RecordingInProgress;
-    emit(
-      current.copyWith(
-        availableStorageMB: event.availableMB,
-        isStorageLow: event.isLow,
-      ),
+    _storageMB = event.availableMB;
+    _storageLow = event.isLow;
+    _roomLeft = event.roomLeft;
+    if (state is RecordingInProgress || state is RecordingPaused) {
+      emit(_live());
+    }
+  }
+
+  /// The state of the recording under way, from what is known about it.
+  RecordingBlocState _live() {
+    final id = _id!;
+    if (_paused) {
+      return RecordingPaused(
+        recordingId: id,
+        totalDuration: _total,
+        chunkIndex: _partIndex,
+        completedChunks: _savedParts.length,
+        photos: _photoList,
+        availableStorageMB: _storageMB,
+      );
+    }
+    return RecordingInProgress(
+      recordingId: id,
+      totalDuration: _total,
+      chunkIndex: _partIndex,
+      completedChunks: _savedParts.length,
+      amplitude: _level,
+      photos: _photoList,
+      availableStorageMB: _storageMB,
+      isStorageLow: _storageLow,
+      roomLeft: _roomLeft,
+      isNearMaxDuration: _nearLimit,
+      trouble: _trouble,
     );
-  }
-
-  void _onMaxDurationWarning(
-    MaxDurationWarningBlocEvent event,
-    Emitter<RecordingBlocState> emit,
-  ) {
-    _isNearMaxDuration = true;
-    if (state is RecordingInProgress) {
-      emit((state as RecordingInProgress).copyWith(isNearMaxDuration: true));
-    }
-  }
-
-  void _onError(
-    RecordingErrorOccurredEvent event,
-    Emitter<RecordingBlocState> emit,
-  ) {
-    emit(RecordingError(message: event.message));
-  }
-
-  /// Route recorder events to BLoC events.
-  void _handleRecorderEvent(RecordingEvent event) {
-    switch (event) {
-      case AmplitudeEvent(:final normalizedAmplitude):
-        add(AmplitudeUpdatedEvent(normalizedAmplitude));
-      case DurationUpdateEvent(
-        :final totalDuration,
-        :final chunkDuration,
-        :final chunkIndex,
-      ):
-        add(
-          DurationTickEvent(
-            totalDuration: totalDuration,
-            chunkDuration: chunkDuration,
-            chunkIndex: chunkIndex,
-          ),
-        );
-      case ChunkCompletedEvent(
-        :final chunkIndex,
-        :final filePath,
-        :final duration,
-        :final sizeBytes,
-      ):
-        add(
-          ChunkCompletedBlocEvent(
-            chunkIndex: chunkIndex,
-            filePath: filePath,
-            durationMs: duration.inMilliseconds,
-            sizeBytes: sizeBytes,
-          ),
-        );
-      case MaxDurationWarningEvent():
-        add(const MaxDurationWarningBlocEvent());
-      case MaxDurationReachedEvent():
-        _stoppedAtMaxDuration = true;
-        add(const StopRecordingEvent());
-      case RecordingErrorEvent(:final message):
-        add(RecordingErrorOccurredEvent(message));
-      case RecordingStartedEvent():
-      case RecordingStoppedEvent():
-      case RecordingPausedEvent():
-      case RecordingResumedEvent():
-      case ChunkDurationAdjustedEvent():
-        break;
-    }
-  }
-
-  String? _getCurrentRecordingId() {
-    if (state is RecordingInProgress) {
-      return (state as RecordingInProgress).recordingId;
-    }
-    if (state is RecordingPaused) {
-      return (state as RecordingPaused).recordingId;
-    }
-    return null;
   }
 
   @override
   Future<void> close() async {
-    _recorderSub?.cancel();
-    _storageSub?.cancel();
-    _storageMonitor.stopMonitoring();
+    await _newsSub?.cancel();
+    await _storageSub?.cancel();
+    _storage.stopMonitoring();
     return super.close();
   }
 }

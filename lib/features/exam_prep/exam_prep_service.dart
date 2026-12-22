@@ -113,8 +113,13 @@ class ExamPrepService {
 
   /// Every quiz and exam the lectures announced, once each: upcoming first,
   /// soonest first, then undated, then past ones.
+  ///
+  /// A quiz the class representative [posted] counts as announced too, and is
+  /// added after the lectures so its title and date win: it is the most recent
+  /// word, and it is what the Quizzes list opened this screen for.
   static List<PrepExam> announcedExams(
     List<PrepLecture> lectures, {
+    List<PostedNote> posted = const [],
     DateTime? now,
   }) {
     final today = _day(now ?? DateTime.now());
@@ -129,6 +134,15 @@ class ExamPrepService {
         // A later lecture's mention usually carries the newer details.
         byKey[exam.key] = exam;
       }
+    }
+    for (final post in posted) {
+      if (post.kind != 'quiz' || post.title.isEmpty) continue;
+      final exam = PrepExam(
+        title: post.title,
+        date: post.dueAt,
+        details: post.body.isEmpty ? null : post.body,
+      );
+      byKey[exam.key] = exam;
     }
 
     int rank(PrepExam e) {
@@ -195,24 +209,33 @@ class ExamPrepService {
   /// the viva that was added, the chapter that was dropped — so a pack without
   /// it is missing the teacher's most recent word.
   ///
-  /// Matched on the course name, because a post is addressed to a course
-  /// ("Advanced Database Systems") and not to a row in this phone's database.
+  /// A post belongs to this course when the class filed it under this folder,
+  /// or under the class subject this folder was made from, or, for a folder
+  /// the student made themselves, when it carries the same name.
+  ///
+  /// This read `class_announcements` until that table was dropped (database
+  /// v13), so every pack failed with "no such table", for everyone, class or
+  /// no class. A test now runs it against the real schema.
   static Future<List<PostedNote>> classPosts(String subjectId) async {
     final db = await RecordingDatabase.database;
     final rows = await db.rawQuery(
       '''
-      SELECT a.author_name, a.kind, a.title, a.body, a.created_at, a.due_at
-      FROM class_announcements a
-      JOIN subjects s ON lower(trim(s.name)) = lower(trim(a.subject))
-      WHERE s.id = ? AND a.flagged = 0
-      ORDER BY a.created_at ASC
+      SELECT p.author, p.kind, p.title, p.body, p.created_at, p.due_at
+      FROM class_posts p, subjects s
+      WHERE s.id = ?
+        AND (p.subject_id = s.id
+          OR (s.class_subject_id IS NOT NULL
+              AND p.class_subject_id = s.class_subject_id)
+          OR (p.subject_id IS NULL
+              AND lower(trim(p.subject_name)) = lower(trim(s.name))))
+      ORDER BY p.created_at ASC
       ''',
       [subjectId],
     );
     return [
       for (final row in rows)
         PostedNote(
-          author: (row['author_name'] as String? ?? '').trim(),
+          author: (row['author'] as String? ?? '').trim(),
           kind: (row['kind'] as String? ?? 'notice').trim(),
           title: (row['title'] as String? ?? '').trim(),
           body: (row['body'] as String? ?? '').trim(),
@@ -395,16 +418,10 @@ Then offer to quiz me one question at a time, in this teacher's style, and to te
     );
   }
 
-  static String _notesWithoutTranscript(PrepLecture l) {
-    final markdown = l.notesMarkdown ?? '';
-    // Cut at the transcript heading; the transcript is added separately.
-    final match = RegExp(
-      r'^\s{0,3}(#{1,6}\s*|\*\*)?\s*transcript\b.*$',
-      caseSensitive: false,
-      multiLine: true,
-    ).firstMatch(markdown);
-    return match == null ? markdown : markdown.substring(0, match.start);
-  }
+  /// The transcript is added separately. This used to cut only at a heading
+  /// starting with "Transcript", so "## Full transcript" went in twice.
+  static String _notesWithoutTranscript(PrepLecture l) =>
+      NotesParser.withoutTranscript(l.notesMarkdown ?? '');
 
   static String _examLine(PrepExam exam) => [
     exam.title,

@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
@@ -113,44 +115,67 @@ class ClassReminderService {
     await reschedule();
   }
 
+  /// The reschedule in progress, so the next one waits its turn.
+  Future<void> _last = Future.value();
+
   /// Rebuild every class reminder from the timetable.
   ///
   /// Called at launch and after any timetable change. Cheap: a week holds a
   /// few dozen classes at most.
-  Future<void> reschedule() async {
+  ///
+  /// One at a time. Two of these interleaved would have one cancelling what
+  /// the other had just set.
+  Future<void> reschedule() => _last = _last.then((_) => _reschedule());
+
+  Future<void> _reschedule() async {
     try {
       await _ensureTimeZone();
+      final wanted = <int, ClassSlot>{
+        if (await isEnabled())
+          for (final slot in await _timetable.list())
+            if (slot.remind) _idFor(slot): slot,
+      };
 
-      for (final pending in await _plugin.pendingNotificationRequests()) {
-        if (pending.payload?.startsWith(classPayloadPrefix) ?? false) {
-          await _plugin.cancel(id: pending.id);
-        }
-      }
-      if (!await isEnabled()) return;
-
-      final mode = await canBeExact()
+      final mode = wanted.isNotEmpty && await canBeExact()
           ? AndroidScheduleMode.exactAllowWhileIdle
           : AndroidScheduleMode.inexactAllowWhileIdle;
 
-      for (final slot in await _timetable.list()) {
-        if (!slot.remind) continue;
-        await _plugin.zonedSchedule(
-          id: _idFor(slot),
-          title: '${slot.displayName} starts in ${lead.inMinutes} min',
-          body: [
-            if (slot.room != null) slot.room!,
-            'Tap to start recording',
-          ].join(' · '),
-          scheduledDate: _nextNudge(slot),
-          notificationDetails: const NotificationDetails(
-            android: _channel,
-            iOS: DarwinNotificationDetails(),
-          ),
-          androidScheduleMode: mode,
-          // Repeats every week at the same day and time.
-          matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
-          payload: '$classPayloadPrefix${slot.id}',
-        );
+      // Setting one replaces what was waiting under the same id, so nothing is
+      // cancelled until its replacement is in place. Cancelling first left a
+      // phone switched off at the wrong moment with no reminders at all.
+      for (final MapEntry(key: id, value: slot) in wanted.entries) {
+        try {
+          await _plugin.zonedSchedule(
+            id: id,
+            title: '${slot.displayName} starts in ${lead.inMinutes} min',
+            body: [
+              if (slot.room != null) slot.room!,
+              'Tap to start recording',
+            ].join(' · '),
+            scheduledDate: tz.TZDateTime.from(
+              nextNudge(slot, DateTime.now()),
+              tz.local,
+            ),
+            notificationDetails: const NotificationDetails(
+              android: _channel,
+              iOS: DarwinNotificationDetails(),
+            ),
+            androidScheduleMode: mode,
+            // Repeats every week at the same day and time.
+            matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
+            payload: '$classPayloadPrefix${slot.id}',
+          );
+        } catch (e) {
+          // One class that cannot be set must not cost them the others.
+          debugPrint('ClassReminderService: could not set ${slot.id}: $e');
+        }
+      }
+
+      for (final pending in await _plugin.pendingNotificationRequests()) {
+        final ours = pending.payload?.startsWith(classPayloadPrefix) ?? false;
+        if (ours && !wanted.containsKey(pending.id)) {
+          await _plugin.cancel(id: pending.id);
+        }
       }
     } catch (e, stack) {
       debugPrint('ClassReminderService: could not schedule: $e\n$stack');
@@ -190,13 +215,14 @@ class ClassReminderService {
     } catch (_) {}
   }
 
-  /// Next time [slot]'s nudge is due, in the device's time zone.
+  /// Next time [slot]'s nudge is due after [now], on the device's own clock.
   ///
-  /// Worked out in the device's own clock, then converted, so it lands on the
-  /// right instant even if the zone lookup fell back to UTC.
-  tz.TZDateTime _nextNudge(ClassSlot slot) {
-    final now = DateTime.now();
-    final nudgeMinute = slot.startMinute - lead.inMinutes;
+  /// Worked out there and then converted, so it lands on the right instant
+  /// even if the zone lookup fell back to UTC.
+  @visibleForTesting
+  static DateTime nextNudge(ClassSlot slot, DateTime now) {
+    // Two minutes before a class at midnight is the day before.
+    final nudgeMinute = max(0, slot.startMinute - lead.inMinutes);
     var date = DateTime(
       now.year,
       now.month,
@@ -213,7 +239,7 @@ class ClassReminderService {
         date.minute,
       );
     }
-    return tz.TZDateTime.from(date, tz.local);
+    return date;
   }
 
   static int _idFor(ClassSlot slot) =>

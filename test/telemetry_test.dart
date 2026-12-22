@@ -5,6 +5,9 @@ import 'package:my_lecto/core/telemetry/telemetry.dart';
 import 'package:my_lecto/core/telemetry/telemetry_events.dart';
 import 'package:my_lecto/core/telemetry/crash_reporting.dart';
 import 'package:my_lecto/core/telemetry/telemetry_guard.dart';
+import 'package:my_lecto/core/telemetry/telemetry_outbox.dart';
+import 'package:my_lecto/core/telemetry/telemetry_uploader.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('the content firewall', () {
@@ -163,4 +166,66 @@ void main() {
       );
     });
   });
+
+  group('delete everything', () {
+    test('reaches the server even after sharing was turned off', () async {
+      // Turned off first, then asked to delete: the id was "not there" and
+      // nothing on the server was touched, while the screen said Deleted.
+      SharedPreferences.setMockInitialValues({'installId': 'install-1'});
+      final outbox = _EmptyOutbox();
+      final server = _ServerThatRemembers(outbox);
+      final telemetry = Telemetry(outbox: outbox, uploader: server);
+
+      final cleared = await telemetry.forgetEverything();
+
+      expect(server.asked, ['install-1']);
+      expect(cleared, isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('installId'), isNull);
+    });
+
+    test('says so when the server could not be reached', () async {
+      SharedPreferences.setMockInitialValues({'installId': 'install-1'});
+      final outbox = _EmptyOutbox();
+      final telemetry = Telemetry(
+        outbox: outbox,
+        uploader: _ServerThatRemembers(outbox, answers: false),
+      );
+
+      expect(await telemetry.forgetEverything(), isFalse);
+    });
+
+    test('nothing to delete when nothing was ever sent', () async {
+      SharedPreferences.setMockInitialValues({});
+      final outbox = _EmptyOutbox();
+      final server = _ServerThatRemembers(outbox);
+
+      final cleared = await Telemetry(
+        outbox: outbox,
+        uploader: server,
+      ).forgetEverything();
+
+      expect(server.asked, isEmpty);
+      expect(cleared, isTrue);
+    });
+  });
+}
+
+class _EmptyOutbox extends TelemetryOutbox {
+  @override
+  Future<void> clear() async {}
+}
+
+class _ServerThatRemembers extends TelemetryUploader {
+  _ServerThatRemembers(TelemetryOutbox outbox, {this.answers = true})
+    : super(outbox: outbox);
+
+  final bool answers;
+  final asked = <String>[];
+
+  @override
+  Future<bool> deleteEverythingFor(String installId) async {
+    asked.add(installId);
+    return answers;
+  }
 }

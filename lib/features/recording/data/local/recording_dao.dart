@@ -1,5 +1,6 @@
 import 'package:sqflite/sqflite.dart';
 
+import '../../../../core/utils/local_changes.dart';
 import 'recording_database.dart';
 
 /// Data Access Object for recording persistence.
@@ -30,6 +31,7 @@ class RecordingDao {
       'created_at': now,
       'updated_at': now,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    LocalChanges.bump();
   }
 
   /// Update recording status and duration.
@@ -46,6 +48,9 @@ class RecordingDao {
     if (totalDurationMs != null) updates['total_duration_ms'] = totalDurationMs;
 
     await db.update('recordings', updates, where: 'id = ?', whereArgs: [id]);
+    // The length alone is written every little while during a recording, and
+    // is no reason to read every list again.
+    if (status != null) LocalChanges.bump();
   }
 
   /// Rename or re-file a recording on this device.
@@ -70,6 +75,7 @@ class RecordingDao {
       where: 'id = ?',
       whereArgs: [id],
     );
+    LocalChanges.bump();
   }
 
   /// Store notes for a recording on this device.
@@ -89,12 +95,16 @@ class RecordingDao {
       'notes_markdown': notesMarkdown,
       'notes_updated_at': now,
       'updated_at': now,
+      // They pasted these themselves. If this lecture came from the class, a
+      // later correction from the class must not replace them.
+      'notes_mine': 1,
     };
     if (transcriptMarkdown != null && transcriptMarkdown.isNotEmpty) {
       updates['transcript_markdown'] = transcriptMarkdown;
     }
 
     await db.update('recordings', updates, where: 'id = ?', whereArgs: [id]);
+    LocalChanges.bump();
   }
 
   /// Replace just the notes body, keeping the source and transcript.
@@ -114,6 +124,44 @@ class RecordingDao {
       where: 'id = ?',
       whereArgs: [id],
     );
+    LocalChanges.bump();
+  }
+
+  /// Change the notes as they are at this moment, in one step. Returns
+  /// whether anything changed.
+  ///
+  /// Two boxes of the same lecture ticked one after the other each used to
+  /// read the notes, change a line and write them all back, and the slower
+  /// one put the quicker one's box back to empty.
+  Future<bool> rewriteNotes(
+    String id,
+    String Function(String notes) change,
+  ) async {
+    final db = await RecordingDatabase.database;
+    final changed = await db.transaction((txn) async {
+      final rows = await txn.query(
+        'recordings',
+        columns: ['notes_markdown'],
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      final notes = rows.firstOrNull?['notes_markdown'] as String?;
+      if (notes == null || notes.isEmpty) return false;
+      final after = change(notes);
+      if (after == notes) return false;
+      await txn.update(
+        'recordings',
+        {
+          'notes_markdown': after,
+          'updated_at': DateTime.now().toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      return true;
+    });
+    if (changed) LocalChanges.bump();
+    return changed;
   }
 
   /// Locally stored notes for a recording, or null when there are none.
@@ -179,12 +227,38 @@ class RecordingDao {
   }
 
   /// Delete a recording and all its chunks/photos (via CASCADE).
+  ///
+  /// All of it or none: a phone switched off half way through used to be able
+  /// to keep a lecture whose audio rows were already gone.
   Future<void> deleteRecording(String id) async {
     final db = await RecordingDatabase.database;
-    // Manual cascade since sqflite doesn't enforce FK constraints by default
-    await db.delete('photos', where: 'recording_id = ?', whereArgs: [id]);
-    await db.delete('audio_chunks', where: 'recording_id = ?', whereArgs: [id]);
-    await db.delete('recordings', where: 'id = ?', whereArgs: [id]);
+    await db.transaction((txn) async {
+      // A lecture the class shared is remembered as deleted, or the next time
+      // the class is read from the beginning it would simply come back.
+      final shared = await txn.rawQuery(
+        'SELECT r.from_note_id AS note, s.class_subject_id AS subject '
+        'FROM recordings r LEFT JOIN subjects s ON s.id = r.subject_id '
+        'WHERE r.id = ? AND r.from_note_id IS NOT NULL',
+        [id],
+      );
+      for (final row in shared) {
+        await txn.insert('class_gone', {
+          'id': row['note'],
+          'class_subject_id': row['subject'],
+          'gone_at': DateTime.now().toIso8601String(),
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+
+      // Manual cascade since sqflite doesn't enforce FK constraints by default
+      await txn.delete('photos', where: 'recording_id = ?', whereArgs: [id]);
+      await txn.delete(
+        'audio_chunks',
+        where: 'recording_id = ?',
+        whereArgs: [id],
+      );
+      await txn.delete('recordings', where: 'id = ?', whereArgs: [id]);
+    });
+    LocalChanges.bump();
   }
 
   // === Audio Chunks ===

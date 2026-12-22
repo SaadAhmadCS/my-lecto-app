@@ -15,6 +15,7 @@ import '../../../../core/theme/app_spacing.dart';
 import '../bloc/recording_bloc.dart';
 import '../bloc/recording_event.dart';
 import '../bloc/recording_state.dart';
+import '../../data/services/recorder_news.dart';
 import '../widgets/photo_strip.dart';
 import '../widgets/recording_controls.dart';
 import '../widgets/recording_timer.dart';
@@ -25,10 +26,10 @@ import '../widgets/waveform_visualizer.dart';
 ///
 /// Full-screen recording interface with:
 /// - Live waveform visualization
-/// - Timer with chunk progress
+/// - The time recorded, and whether the lecture is being heard
 /// - Record/pause/stop controls
 /// - Camera capture for board photos
-/// - Storage & connectivity status
+/// - The room left on the phone
 class RecordingScreen extends StatelessWidget {
   /// When set (e.g. opened from a subject), recording starts in this
   /// subject without showing the subject picker.
@@ -85,6 +86,21 @@ class _SessionLifecycleState extends State<_SessionLifecycle> {
     if (subjectId != null && !_bloc.isActive) {
       startRecordingIn(context, subjectId);
     }
+    _collectLostPhoto();
+  }
+
+  /// A phone short of memory can close Lecto's screen while its camera is
+  /// open. The recording goes on, and the photo is handed back here.
+  Future<void> _collectLostPhoto() async {
+    if (!_bloc.isActive) return;
+    try {
+      final lost = await ImagePicker().retrieveLostData();
+      for (final photo in lost.files ?? const <XFile>[]) {
+        _bloc.add(CapturePhotoEvent(photoFilePath: photo.path));
+      }
+    } catch (e) {
+      debugPrint('RecordingScreen: no lost photo to collect: $e');
+    }
   }
 
   @override
@@ -116,7 +132,9 @@ class _RecordingScreenBody extends StatelessWidget {
             // Mid-recording this minimises rather than closes: the recording
             // carries on and the pill at the bottom brings you back.
             final active =
-                state is RecordingInProgress || state is RecordingPaused;
+                state is RecordingInProgress ||
+                state is RecordingPaused ||
+                state is RecordingSaving;
             return IconButton(
               icon: Icon(
                 active
@@ -141,23 +159,6 @@ class _RecordingScreenBody extends StatelessWidget {
             context.read<ClassReminderService>().cancelEndNudge();
             _showCompletionDialog(context, state);
           }
-          if (state is RecordingError) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(state.message),
-                backgroundColor: AppColors.error,
-                action: state.canRetry
-                    ? SnackBarAction(
-                        label: 'Settings',
-                        textColor: Colors.white,
-                        onPressed: () {
-                          openAppSettings();
-                        },
-                      )
-                    : null,
-              ),
-            );
-          }
         },
         builder: (context, state) {
           return switch (state) {
@@ -165,6 +166,7 @@ class _RecordingScreenBody extends StatelessWidget {
             RecordingRequestingPermissions() => _buildPermissionsView(),
             RecordingInProgress() => _buildRecordingView(context, state),
             RecordingPaused() => _buildPausedView(context, state),
+            RecordingSaving() => _buildSavingView(),
             RecordingCompleted() => _buildCompletedView(context, state),
             RecordingError() => _buildErrorView(context, state),
           };
@@ -190,11 +192,7 @@ class _RecordingScreenBody extends StatelessWidget {
           const SizedBox(height: AppSpacing.xxl),
 
           // Timer placeholder
-          const RecordingTimer(
-            totalDuration: Duration.zero,
-            chunkIndex: 0,
-            completedChunks: 0,
-          ),
+          const RecordingTimer(totalDuration: Duration.zero),
 
           const Spacer(),
 
@@ -224,17 +222,22 @@ class _RecordingScreenBody extends StatelessWidget {
     );
   }
 
-  /// Permissions request view.
-  Widget _buildPermissionsView() {
-    return const Center(
+  /// Asking for the microphone, and waiting for its first sound.
+  Widget _buildPermissionsView() => _waiting('Starting the microphone…');
+
+  /// Stop was pressed: the last second is being written down.
+  Widget _buildSavingView() => _waiting('Saving the lecture…');
+
+  Widget _waiting(String text) {
+    return Center(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          CircularProgressIndicator(color: AppColors.primary),
-          SizedBox(height: AppSpacing.lg),
+          const CircularProgressIndicator(color: AppColors.primary),
+          const SizedBox(height: AppSpacing.lg),
           Text(
-            'Requesting permissions...',
-            style: TextStyle(color: AppColors.textSecondaryDark),
+            text,
+            style: const TextStyle(color: AppColors.textSecondaryDark),
           ),
         ],
       ),
@@ -254,7 +257,8 @@ class _RecordingScreenBody extends StatelessWidget {
             child: StorageStatusBar(
               availableMB: state.availableStorageMB,
               isStorageLow: state.isStorageLow,
-              completedChunks: state.completedChunks,
+              roomLeft: state.roomLeft,
+              photos: state.photos.length,
             ),
           ),
 
@@ -265,7 +269,7 @@ class _RecordingScreenBody extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
             child: WaveformVisualizer(
               amplitude: state.amplitude,
-              isActive: true,
+              isActive: state.trouble != MicTrouble.lost,
             ),
           ),
 
@@ -274,8 +278,7 @@ class _RecordingScreenBody extends StatelessWidget {
           // Timer
           RecordingTimer(
             totalDuration: state.totalDuration,
-            chunkIndex: state.chunkIndex,
-            completedChunks: state.completedChunks,
+            trouble: state.trouble,
           ),
 
           const Spacer(),
@@ -297,11 +300,14 @@ class _RecordingScreenBody extends StatelessWidget {
                   color: AppColors.textTertiaryDark,
                 ),
                 SizedBox(width: 6),
-                Text(
-                  'Lock the phone or leave the app — it keeps recording',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: AppColors.textTertiaryDark,
+                Flexible(
+                  child: Text(
+                    'Lock the phone or leave the app — it keeps recording',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: AppColors.textTertiaryDark,
+                    ),
                   ),
                 ),
               ],
@@ -380,7 +386,8 @@ class _RecordingScreenBody extends StatelessWidget {
                   const SizedBox(width: AppSpacing.sm),
                   Expanded(
                     child: Text(
-                      'Low storage — chunks shortened to save space',
+                      '${state.roomLeft ?? 'Space is running low'}. If it '
+                      'runs out, Lecto stops and saves the lecture.',
                       style: TextStyle(
                         fontSize: 12,
                         color: AppColors.warning.withValues(alpha: 0.9),
@@ -413,12 +420,7 @@ class _RecordingScreenBody extends StatelessWidget {
           const SizedBox(height: AppSpacing.xxl),
 
           // Timer (paused)
-          RecordingTimer(
-            totalDuration: state.totalDuration,
-            chunkIndex: 0,
-            completedChunks: state.completedChunks,
-            isPaused: true,
-          ),
+          RecordingTimer(totalDuration: state.totalDuration, isPaused: true),
 
           const Spacer(),
 
@@ -461,8 +463,8 @@ class _RecordingScreenBody extends StatelessWidget {
               size: 72,
             ),
             const SizedBox(height: AppSpacing.lg),
-            const Text(
-              'Saved to this subject',
+            Text(
+              state.listed ? 'Saved to this subject' : 'Saved on your phone',
               style: TextStyle(
                 fontSize: 24,
                 fontWeight: FontWeight.w700,
@@ -487,9 +489,13 @@ class _RecordingScreenBody extends StatelessWidget {
             const SizedBox(height: AppSpacing.sm),
             Text(
               [
-                if (state.stoppedAtMaxDuration)
+                if (state.stopReason == StopReason.tooLong)
                   'Stopped automatically at the 8-hour limit.',
-                'Share it to your AI app to get notes',
+                if (state.stopReason == StopReason.storageFull)
+                  'Stopped because the phone ran out of space.',
+                state.listed
+                    ? 'Share it to your AI app to get notes'
+                    : 'Close and open Lecto again to see it in your lectures.',
               ].join('\n'),
               textAlign: TextAlign.center,
               style: TextStyle(
@@ -499,25 +505,28 @@ class _RecordingScreenBody extends StatelessWidget {
               ),
             ),
             const SizedBox(height: AppSpacing.xxl),
-            FilledButton.icon(
-              onPressed: () {
-                Navigator.of(context).pop();
-                // push, not go: go replaces the stack, which left the detail
-                // screen with nothing to pop back to.
-                context.push('/recording/${state.recordingId}?title=Recording');
-              },
-              // Nothing is being generated in the background, so the next step
-              // is the share.
-              icon: const Icon(Icons.ios_share_rounded),
-              label: const Text('Share to your AI'),
-              style: FilledButton.styleFrom(
-                backgroundColor: AppColors.primary,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: AppSpacing.xl,
-                  vertical: AppSpacing.md,
+            if (state.listed)
+              FilledButton.icon(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  // push, not go: go replaces the stack, which left the detail
+                  // screen with nothing to pop back to.
+                  context.push(
+                    '/recording/${state.recordingId}?title=Recording',
+                  );
+                },
+                // Nothing is being generated in the background, so the next step
+                // is the share.
+                icon: const Icon(Icons.ios_share_rounded),
+                label: const Text('Share to your AI'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppColors.primary,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.xl,
+                    vertical: AppSpacing.md,
+                  ),
                 ),
               ),
-            ),
             const SizedBox(height: AppSpacing.md),
             TextButton.icon(
               onPressed: () => Navigator.of(context).pop(),
@@ -556,7 +565,15 @@ class _RecordingScreenBody extends StatelessWidget {
               ),
             ),
             const SizedBox(height: AppSpacing.xl),
-            if (state.canRetry)
+            if (state.fixInSettings)
+              FilledButton(
+                onPressed: openAppSettings,
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppColors.primary,
+                ),
+                child: const Text('Open settings'),
+              )
+            else if (state.canRetry)
               FilledButton(
                 onPressed: () => _beginRecording(context),
                 style: FilledButton.styleFrom(
@@ -588,17 +605,29 @@ class _RecordingScreenBody extends StatelessWidget {
   }
 
   /// Capture a photo using the camera.
+  ///
+  /// The bloc is read before the camera opens: by the time it closes this
+  /// screen may have gone, and the photo still belongs to the recording.
   Future<void> _capturePhoto(BuildContext context) async {
-    final picker = ImagePicker();
-    final image = await picker.pickImage(
-      source: ImageSource.camera,
-      imageQuality: 70, // Compress to save storage
-      maxWidth: 1920,
-    );
-
-    if (image != null && context.mounted) {
-      context.read<RecordingBloc>().add(
-        CapturePhotoEvent(photoFilePath: image.path),
+    final bloc = context.read<RecordingBloc>();
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final image = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        imageQuality: 70, // Compress to save storage
+        maxWidth: 1920,
+      );
+      if (image != null) {
+        bloc.add(CapturePhotoEvent(photoFilePath: image.path));
+      }
+    } catch (e) {
+      debugPrint('RecordingScreen: camera did not open: $e');
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'The camera didn’t open. The recording is still going.',
+          ),
+        ),
       );
     }
   }

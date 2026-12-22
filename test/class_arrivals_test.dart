@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_lecto/features/class_space/data/class_populator.dart';
 import 'package:my_lecto/features/class_space/services/class_arrivals.dart';
+import 'package:my_lecto/features/class_space/services/push_service.dart';
 
 /// What the one notification says.
 ///
@@ -23,13 +24,31 @@ void main() {
     });
 
     test('lectures and announcements together', () {
-      const a = Populated(lectures: 2, posts: 1, names: ['Ahmed', 'Sana']);
+      const a = Populated(
+        lectures: 2,
+        posts: 1,
+        work: 1,
+        names: ['Ahmed', 'Sana'],
+      );
       expect(
         ClassArrivals.titleFor(a),
         '2 lectures and 1 announcement from your class',
       );
       expect(ClassArrivals.bodyFor(a), contains('Ahmed and Sana'));
       expect(ClassArrivals.bodyFor(a), contains('tasks'));
+    });
+
+    test('a class cancelled is not sent looking in the tasks', () {
+      const a = Populated(posts: 1, names: ['Sana']);
+      expect(ClassArrivals.titleFor(a), '1 announcement from your class');
+      expect(ClassArrivals.bodyFor(a), isNot(contains('tasks')));
+      expect(ClassArrivals.payloadFor(a), PushService.newsPayload);
+    });
+
+    test('an assignment opens the tasks', () {
+      const a = Populated(posts: 2, work: 2, names: ['Sana']);
+      expect(ClassArrivals.bodyFor(a), contains('tasks'));
+      expect(ClassArrivals.payloadFor(a), PushService.classPayload);
     });
 
     test('a crowd is named, then counted', () {

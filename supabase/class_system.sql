@@ -124,8 +124,9 @@ create table if not exists public.class_subjects (
   teacher    text,
   color      text not null default '#6366F1',
   is_lab     boolean not null default false,
-  created_at timestamptz not null default now(),
-  unique (class_id, name)
+  created_at timestamptz not null default now()
+  -- One subject of a name at a time, among those still running: see
+  -- idx_class_subjects_current_name under Semesters, below.
 );
 
 -- When this subject meets. The CR types it once and forty students stop
@@ -235,5 +236,64 @@ create table if not exists public.device_tokens (
 );
 
 create index if not exists idx_tokens_user on public.device_tokens (user_id);
+
+-- ---------------------------------------------------------------------------
+-- Semesters
+-- ---------------------------------------------------------------------------
+--
+-- A class goes on from one semester to the next: BCS-6A becomes BCS-7A, with
+-- new subjects. The old subjects are ended, not deleted. Their lectures and
+-- announcements stay where the class can read them, phones file them away
+-- under the name they ended as, and their timetable stops.
+
+alter table public.class_subjects add column if not exists ended_at timestamptz;
+
+-- What the class was called when this subject ended, like "BCS-6A". Phones
+-- file the subject under it.
+alter table public.class_subjects add column if not exists ended_as text;
+
+-- Its weekly times as they were, so a subject ended by mistake comes back
+-- with its timetable.
+alter table public.class_subjects add column if not exists ended_slots jsonb;
+
+-- One subject of a name among those still running. "Final Year Project" in
+-- the 7th semester and again in the 8th is two subjects, and the old unique
+-- (class_id, name) refused the second.
+do $do$
+declare
+  c text;
+begin
+  for c in
+    select con.conname
+    from pg_constraint con
+    where con.conrelid = 'public.class_subjects'::regclass
+      and con.contype = 'u'
+      and (select array_agg(att.attname::text order by att.attname)
+           from pg_attribute att
+           where att.attrelid = con.conrelid
+             and att.attnum = any (con.conkey)) = array['class_id', 'name']
+  loop
+    execute format('alter table public.class_subjects drop constraint %I', c);
+  end loop;
+end
+$do$;
+
+create unique index if not exists idx_class_subjects_current_name
+  on public.class_subjects (class_id, name) where ended_at is null;
+
+-- Subjects somebody left, was taken out of, or was refused. Somebody already
+-- in a class is let into its new subjects without waiting for the CR, but
+-- never into one of these: otherwise a student the CR took out of a subject
+-- would ask again and be straight back in. Only the functions read it.
+create table if not exists public.enrol_gone (
+  subject_id uuid not null
+               references public.class_subjects(id) on delete cascade,
+  user_id    uuid not null,
+  gone_at    timestamptz not null default now(),
+  primary key (subject_id, user_id)
+);
+
+alter table public.enrol_gone enable row level security;
+revoke all on public.enrol_gone from anon, authenticated;
 
 commit;

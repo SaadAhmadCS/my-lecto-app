@@ -1,5 +1,6 @@
 import 'package:get_it/get_it.dart';
 
+import '../../features/class_space/services/class_sync.dart';
 import '../../features/recording/data/local/recording_dao.dart';
 import '../../features/recording/data/local/recording_feed.dart';
 import '../../features/recording/data/services/audio_recorder_service.dart';
@@ -52,6 +53,14 @@ Future<void> initServiceLocator() async {
     () => ClassReminderService(
       notifications: sl<NotificationService>(),
       timetable: sl<TimetableDao>(),
+    ),
+  );
+
+  // === The class ===
+  sl.registerLazySingleton<ClassSync>(
+    () => ClassSync(
+      notifications: sl<NotificationService>(),
+      reminders: sl<ClassReminderService>(),
     ),
   );
 

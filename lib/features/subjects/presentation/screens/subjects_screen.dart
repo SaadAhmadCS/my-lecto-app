@@ -5,6 +5,8 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../../core/errors/error_messages.dart';
+import '../../../../core/routes/app_router.dart';
+import '../../data/semesters.dart';
 import '../../data/subject_dao.dart';
 import '../../../timetable/services/class_reminder_service.dart';
 import '../subject_format.dart';
@@ -69,7 +71,7 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
 
     final timetable = context.read<TimetableDao>();
     try {
-      final subjects = await _subjectDao.listSubjects();
+      final subjects = await _subjectDao.listSubjects(past: true);
       final slots = await timetable.list();
 
       final now = DateTime.now();
@@ -125,10 +127,35 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
     );
   }
 
-  /// Every real subject; Unsorted is shown separately, last.
+  /// This semester's subjects; Unsorted is shown separately, last.
   List<Map<String, dynamic>> get _courses => _subjects
-      .where((s) => s['id'] != RecordingDatabase.unsortedSubjectId)
+      .where(
+        (s) =>
+            s['id'] != RecordingDatabase.unsortedSubjectId &&
+            s['endedAs'] == null,
+      )
       .toList();
+
+  /// Semesters that are over, the latest first, each with its subjects.
+  List<({String label, List<Map<String, dynamic>> subjects})> get _past {
+    final groups = <String, List<Map<String, dynamic>>>{};
+    for (final s in _subjects) {
+      final label = s['endedAs'] as String?;
+      if (label == null || s['id'] == RecordingDatabase.unsortedSubjectId) {
+        continue;
+      }
+      (groups[label] ??= []).add(s);
+    }
+    String latest(List<Map<String, dynamic>> list) => list
+        .map((s) => s['endedAt'] as String? ?? '')
+        .reduce((a, b) => a.compareTo(b) >= 0 ? a : b);
+    final labels = groups.keys.toList()
+      ..sort((a, b) => latest(groups[b]!).compareTo(latest(groups[a]!)));
+    return [for (final l in labels) (label: l, subjects: groups[l]!)];
+  }
+
+  /// Which past semesters are open.
+  final Set<String> _openPast = {};
 
   Map<String, dynamic>? get _unsorted {
     for (final s in _subjects) {
@@ -189,13 +216,20 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
     }
 
     final courses = _courses;
+    final past = _past;
     final labs = courses.where((s) => s['isLab'] == true).length;
     final theory = courses.length - labs;
     final unsorted = _unsorted;
+    // The hero counts every semester; the line under the title, this one.
     final lectures = _subjects.fold<int>(
       0,
       (sum, s) => sum + _recordingCount(s),
     );
+    final lecturesNow = courses.fold<int>(
+      0,
+      (sum, s) => sum + _recordingCount(s),
+    );
+    final ownNow = courses.where((s) => s['classSubjectId'] == null).length;
     final totalMs = _subjects.fold<int>(
       0,
       (sum, s) => sum + ((s['totalDurationMs'] as int?) ?? 0),
@@ -229,47 +263,150 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
           PageTitle(
             title: 'Subjects',
             subtitle: courses.isEmpty
-                ? 'Your courses, and every lecture in them'
+                ? past.isEmpty
+                      ? 'Your courses, and every lecture in them'
+                      : 'A new semester. Add its subjects, or join your class'
                 : [
                     '$theory course${theory == 1 ? '' : 's'}',
                     if (labs > 0) '$labs lab${labs == 1 ? '' : 's'}',
-                    '$lectures lecture${lectures == 1 ? '' : 's'}',
+                    '$lecturesNow lecture${lecturesNow == 1 ? '' : 's'}',
                   ].join(' · '),
             trailing: _ViewToggle(isGrid: _isGridView, onTap: _toggleViewMode),
           ),
           const SizedBox(height: 18),
-          _HoursHero(totalMs: totalMs, lectures: lectures),
+          _HoursHero(
+            totalMs: totalMs,
+            lectures: lectures,
+            everySemester: past.isNotEmpty,
+          ),
           const SizedBox(height: 18),
-          if (_isGridView)
-            GridView.count(
-              crossAxisCount: 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 12,
-              // A grid cell's height comes from its width, so the ratio has
-              // to give way as the phone's font grows — otherwise the course
-              // name and the next class no longer fit in the square.
-              childAspectRatio:
-                  0.9 / MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.3),
-              children: [
-                for (var i = 0; i < tiles.length; i++)
-                  Appear(
-                    index: i,
-                    child: Pressable(scale: 0.96, child: tiles[i]),
-                  ),
-              ],
-            )
-          else
-            for (var i = 0; i < tiles.length; i++)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Appear(
-                  index: i,
-                  child: Pressable(scale: 0.98, child: tiles[i]),
+          ..._laidOut(tiles),
+          if (ownNow > 0) ...[
+            const SizedBox(height: 14),
+            _NewSemesterCard(onTap: _startNewSemester),
+          ],
+          if (past.isNotEmpty) ...[
+            const SizedBox(height: 26),
+            const Padding(
+              padding: EdgeInsets.only(left: 4, bottom: 10),
+              child: Text(
+                'Past semesters',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.textSecondary,
                 ),
               ),
+            ),
+            for (final semester in past) ...[
+              _PastHeader(
+                label: semester.label,
+                subjects: semester.subjects,
+                open: _openPast.contains(semester.label),
+                onTap: () => setState(() {
+                  if (!_openPast.remove(semester.label)) {
+                    _openPast.add(semester.label);
+                  }
+                }),
+              ),
+              if (_openPast.contains(semester.label)) ...[
+                const SizedBox(height: 10),
+                ..._laidOut([
+                  for (final subject in semester.subjects)
+                    _SubjectCard(
+                      subject: subject,
+                      compact: !_isGridView,
+                      onTap: () => _openSubject(subject),
+                      onMore: () => _showSubjectMenu(subject),
+                    ),
+                ]),
+              ],
+              const SizedBox(height: 10),
+            ],
+          ],
         ],
+      ),
+    );
+  }
+
+  /// [tiles] as a grid or a list, whichever they chose.
+  List<Widget> _laidOut(List<Widget> tiles) => [
+    if (_isGridView)
+      GridView.count(
+        crossAxisCount: 2,
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        mainAxisSpacing: 12,
+        crossAxisSpacing: 12,
+        // A grid cell's height comes from its width, so the ratio has
+        // to give way as the phone's font grows — otherwise the course
+        // name and the next class no longer fit in the square.
+        childAspectRatio:
+            0.9 / MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.3),
+        children: [
+          for (var i = 0; i < tiles.length; i++)
+            Appear(
+              index: i,
+              child: Pressable(scale: 0.96, child: tiles[i]),
+            ),
+        ],
+      )
+    else
+      for (var i = 0; i < tiles.length; i++)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Appear(
+            index: i,
+            child: Pressable(scale: 0.98, child: tiles[i]),
+          ),
+        ),
+  ];
+
+  /// The end of a semester, for subjects no class looks after.
+  Future<void> _startNewSemester() async {
+    final own = _courses.where((s) => s['classSubjectId'] == null).length;
+    final fromClass = _courses.any((s) => s['classSubjectId'] != null);
+    final label = await showDialog<String>(
+      context: context,
+      builder: (_) => _NewSemesterDialog(subjects: own, fromClass: fromClass),
+    );
+    if (label == null || !mounted) return;
+    final reminders = context.read<ClassReminderService>();
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final filed = await Semesters.fileAway(label);
+      // Their classes left the timetable, and the reminders with them.
+      await reminders.reschedule();
+      _openPast.remove(label);
+      await _loadSubjects();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            '$filed subject${filed == 1 ? '' : 's'} filed under $label. '
+            'Every lecture is still there.',
+          ),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(ErrorMessages.from(e, action: 'start a new semester')),
+          backgroundColor: AppColors.error,
+        ),
+      );
+    }
+  }
+
+  Future<void> _bringBack(Map<String, dynamic> subject) async {
+    await Semesters.bringBack(subject['id'] as String);
+    await _loadSubjects();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '${subject['name'] ?? 'It'} is back with this semester. Add its '
+          'classes to the timetable if it still meets.',
+        ),
       ),
     );
   }
@@ -295,6 +432,24 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (subject['endedAs'] != null && subject['classSubjectId'] == null)
+              ListTile(
+                leading: const Icon(Icons.undo_rounded),
+                title: const Text('Move back to this semester'),
+                subtitle: Text('Out of ${subject['endedAs']}'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  _bringBack(subject);
+                },
+              ),
+            if (subject['endedAs'] != null && subject['classSubjectId'] != null)
+              ListTile(
+                leading: const Icon(Icons.info_outline_rounded),
+                title: Text('Ended with ${subject['endedAs']}'),
+                subtitle: const Text(
+                  'Your class filed it away. Its lectures stay here.',
+                ),
+              ),
             ListTile(
               leading: const Icon(Icons.edit_outlined),
               title: Text(
@@ -306,6 +461,7 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
               },
             ),
             if (subject['isLab'] != true &&
+                subject['endedAs'] == null &&
                 !_subjects.any((s) => s['labOf'] == subject['id']))
               ListTile(
                 leading: const Icon(Icons.science_outlined),
@@ -327,7 +483,7 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
               ),
               onTap: () {
                 Navigator.of(ctx).pop();
-                _deleteSubject(subject['id'] as String);
+                _deleteSubject(subject);
               },
             ),
           ],
@@ -336,7 +492,41 @@ class _SubjectsScreenState extends State<SubjectsScreen> {
     );
   }
 
-  Future<void> _deleteSubject(String id) async {
+  Future<void> _deleteSubject(Map<String, dynamic> subject) async {
+    final id = subject['id'] as String;
+    // One the class fills. Deleting the folder would only move its lectures
+    // to Unsorted, and the class would put an empty one back the next time
+    // Lecto opened. Leaving the subject is what actually stops it.
+    if (subject['classSubjectId'] != null) {
+      final leave = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: AppColors.darkSurface,
+          title: const Text('This subject comes from your class'),
+          content: Text(
+            'Deleting it here would bring it back the next time Lecto opens. '
+            'To stop getting ${subject['name'] ?? 'it'}, leave it in Your class. '
+            'The lectures you already have stay.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Open Your class'),
+            ),
+          ],
+        ),
+      );
+      if (leave == true && mounted) {
+        await context.push(AppRoutes.classJoin);
+        _loadSubjects();
+      }
+      return;
+    }
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -444,7 +634,14 @@ class _HoursHero extends StatelessWidget {
   final int totalMs;
   final int lectures;
 
-  const _HoursHero({required this.totalMs, required this.lectures});
+  /// Whether past semesters are counted in, so it says so.
+  final bool everySemester;
+
+  const _HoursHero({
+    required this.totalMs,
+    required this.lectures,
+    this.everySemester = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -486,7 +683,8 @@ class _HoursHero extends StatelessWidget {
                   lectures == 0
                       ? 'of lectures recorded, so far'
                       : 'recorded across $lectures '
-                            'lecture${lectures == 1 ? '' : 's'}',
+                            'lecture${lectures == 1 ? '' : 's'}'
+                            '${everySemester ? ', every semester' : ''}',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w700,
@@ -769,6 +967,226 @@ class _LabTag extends StatelessWidget {
           color: AppColors.textOnPrimary,
         ),
       ),
+    );
+  }
+}
+
+/// One semester that is over: its name and what is in it. Opens to show its
+/// subjects.
+class _PastHeader extends StatelessWidget {
+  const _PastHeader({
+    required this.label,
+    required this.subjects,
+    required this.open,
+    required this.onTap,
+  });
+
+  final String label;
+  final List<Map<String, dynamic>> subjects;
+  final bool open;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final lectures = subjects.fold<int>(
+      0,
+      (sum, s) =>
+          sum +
+          ((s['_count'] as Map<String, dynamic>?)?['recordings'] as int? ?? 0),
+    );
+    final ms = subjects.fold<int>(
+      0,
+      (sum, s) => sum + ((s['totalDurationMs'] as int?) ?? 0),
+    );
+    final facts = [
+      '${subjects.length} subject${subjects.length == 1 ? '' : 's'}',
+      '$lectures lecture${lectures == 1 ? '' : 's'}',
+      if (ms > 0) formatHours(ms),
+    ].join(' · ');
+
+    return Material(
+      color: AppColors.surface,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: AppColors.tintLavender,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(
+                  Icons.inventory_2_outlined,
+                  size: 20,
+                  color: AppColors.inkLavender,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      facts,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              AnimatedRotation(
+                turns: open ? 0.25 : 0,
+                duration: const Duration(milliseconds: 180),
+                child: const Icon(
+                  Icons.chevron_right_rounded,
+                  color: AppColors.textMuted,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The way to end a semester for subjects no class looks after.
+class _NewSemesterCard extends StatelessWidget {
+  const _NewSemesterCard({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Colors.transparent,
+    child: InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(16),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+        child: Row(
+          children: const [
+            Icon(
+              Icons.school_outlined,
+              size: 19,
+              color: AppColors.textSecondary,
+            ),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Semester over? File these subjects away',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+            ),
+            Icon(Icons.chevron_right_rounded, color: AppColors.textMuted),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// Asks what to call the semester that ended, and says what happens.
+class _NewSemesterDialog extends StatefulWidget {
+  const _NewSemesterDialog({required this.subjects, required this.fromClass});
+
+  /// How many of their own subjects would be filed away.
+  final int subjects;
+
+  /// Whether some of this semester's subjects come from a class, which
+  /// moves on its own.
+  final bool fromClass;
+
+  @override
+  State<_NewSemesterDialog> createState() => _NewSemesterDialogState();
+}
+
+class _NewSemesterDialogState extends State<_NewSemesterDialog> {
+  late final _name = TextEditingController(text: Semesters.suggestName());
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _done() {
+    final name = _name.text.trim();
+    if (name.isEmpty) return;
+    Navigator.of(context).pop(name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final n = widget.subjects;
+    return AlertDialog(
+      backgroundColor: AppColors.darkSurface,
+      title: const Text('Start a new semester?'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Your $n subject${n == 1 ? '' : 's'} move${n == 1 ? 's' : ''} '
+              'to Past semesters, with every lecture and note in '
+              '${n == 1 ? 'it' : 'them'}. Their classes come off your '
+              'timetable, so this semester\'s can go in.'
+              '${widget.fromClass ? ' Subjects from your class move on their own when your CR starts the next semester.' : ''}',
+              style: const TextStyle(height: 1.45),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _name,
+              autofocus: true,
+              textCapitalization: TextCapitalization.words,
+              maxLength: 40,
+              decoration: const InputDecoration(
+                labelText: 'Call the semester that ended',
+                hintText: 'Like 6th semester, or Fall 2026',
+              ),
+              onSubmitted: (_) => _done(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        ValueListenableBuilder(
+          valueListenable: _name,
+          builder: (_, value, _) => TextButton(
+            onPressed: value.text.trim().isEmpty ? null : _done,
+            child: const Text('File them away'),
+          ),
+        ),
+      ],
     );
   }
 }

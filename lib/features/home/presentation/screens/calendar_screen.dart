@@ -3,9 +3,11 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
+import '../../../../core/utils/local_changes.dart';
 import '../../../../shared/widgets/empty_state.dart';
 import '../widgets/item_detail_sheet.dart';
 import '../../../../shared/widgets/page_title.dart';
+import '../../../class_space/presentation/pull_class.dart';
 import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../subjects/data/subject_dao.dart';
@@ -14,8 +16,8 @@ import '../widgets/deadline_tile.dart';
 
 /// Quizzes, assignments and anything else dated, week by week.
 ///
-/// Nothing is scheduled by hand: these are the deadlines your AI pulled out of
-/// each lecture's notes.
+/// The deadlines your AI pulled out of each lecture's notes, and the ones a CR
+/// posted.
 class CalendarScreen extends StatefulWidget {
   const CalendarScreen({super.key});
 
@@ -23,7 +25,7 @@ class CalendarScreen extends StatefulWidget {
   State<CalendarScreen> createState() => _CalendarScreenState();
 }
 
-class _CalendarScreenState extends State<CalendarScreen> {
+class _CalendarScreenState extends State<CalendarScreen> with ReloadsOnChange {
   late final HomeDigestBuilder _builder = HomeDigestBuilder(
     dao: context.read<RecordingDao>(),
     feed: context.read<RecordingFeed>(),
@@ -41,6 +43,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
     _load();
   }
 
+  @override
+  Future<void> reload() => _load();
+
+  Future<void> _refresh() async {
+    await pullFromClass(context);
+    if (mounted) await _load();
+  }
+
   Future<void> _load() async {
     final digest = await _builder.build();
     if (!mounted) return;
@@ -54,7 +64,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   /// What the deadline is, rather than the lecture that mentioned it.
   void _open(UpcomingItem item) {
-    ItemDetailSheet.showUpcoming(context, item: item).then((_) => _load());
+    ItemDetailSheet.showUpcoming(context, item: item);
   }
 
   /// Items by week: this week, next week, later, and those with no date.
@@ -119,13 +129,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
               )
             : RefreshIndicator(
                 color: AppColors.primary,
-                onRefresh: _load,
+                onRefresh: _refresh,
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(20, 16, 20, 130),
                   children: [
                     const PageTitle(
                       title: 'Calendar',
-                      subtitle: 'Everything dated in your notes',
+                      subtitle: 'From your lectures and your class',
                     ),
                     const SizedBox(height: 16),
                     if (_items.isEmpty)
@@ -257,8 +267,8 @@ class _EmptyCalendar extends StatelessWidget {
       tint: AppColors.tintLavender,
       title: 'Nothing coming up',
       body:
-          'Quizzes and deadlines a lecture mentions show up here, week by '
-          'week.',
+          'Quizzes and deadlines from your lectures and your CR show up here, '
+          'week by week.',
     );
   }
 }

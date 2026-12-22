@@ -1,0 +1,33 @@
+{
+  "id": "31e84632-c321-44d1-97d9-458b426bfa21",
+  "name": "BCS-6A",
+  "member": false,
+  "subjects": [
+    {
+      "id": "78b4da97-1a4b-4796-a8e2-29d093285453",
+      "name": "Compilers",
+      "color": "#f16743",
+      "is_lab": false,
+      "status": null,
+      "teacher": null
+    },
+    {
+      "id": "758d977d-b953-4439-a7ce-e9a56fae2307",
+      "name": "Compilers Lab",
+      "color": "#f16743",
+      "is_lab": true,
+      "status": null,
+      "teacher": null
+    },
+    {
+      "id": "3e96cde8-608f-4795-b9e2-5ce7b18427dd",
+      "name": "Computer Networks",
+      "color": "#2e78e6",
+      "is_lab": false,
+      "status": null,
+      "teacher": "Dr. Net"
+    }
+  ],
+  "department": "CS",
+  "university": "Test Uni"
+}

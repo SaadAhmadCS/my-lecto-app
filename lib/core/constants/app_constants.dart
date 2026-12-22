@@ -5,13 +5,16 @@ class AppConstants {
   static const String appName = 'Lecto';
   static const String appTagline = 'Never miss a word.';
 
+  /// Where the app is handed out, and where /study opens a class on a laptop
+  /// or an iPhone.
+  static const String site = 'https://my-lecto.pages.dev';
+
   // Recording
-  /// Minutes of audio per chunk.
+  /// Minutes of audio per part of a lecture.
   ///
-  /// Chunk length is purely a crash-safety trade-off — a hard crash costs the
-  /// chunk in progress — because chunks are merged into one file before being
-  /// shared. It briefly went to 20 to keep a 3-hour lecture under the AI apps'
-  /// 10-file limit; merging removed that constraint.
+  /// No longer about safety: every second is on the phone as it is spoken,
+  /// and the microphone is not stopped between parts. Parts are what a long
+  /// lecture is shared to an AI in, and are merged into one file otherwise.
   ///
   /// Overridable so a long lecture's chunk count can be reproduced in minutes
   /// rather than hours:
@@ -22,12 +25,13 @@ class AppConstants {
   );
   static const int minChunkDurationMinutes = 5;
   static const int maxChunkDurationMinutes = 30;
-  // HE-AAC at 24kbps mono keeps a 3-hour lecture around 32MB instead of the
-  // ~173MB the old 128kbps setting produced. Speech survives this bitrate
-  // comfortably, Whisper accepts it, and the .m4a container is what the AI
-  // apps accept when a recording is shared out.
+  // Plain AAC at 32kbps mono: a 3-hour lecture is about 43MB. Plain AAC
+  // rather than HE-AAC because only plain AAC can be saved as it is spoken,
+  // which is what makes a lecture survive the app being ended. Speech is
+  // clear at this rate, and each part becomes an .m4a, which every AI app
+  // accepts, once it is finished.
   static const int audioSampleRate = 22050;
-  static const int audioBitRate = 24000;
+  static const int audioBitRate = 32000;
 
   // REC-016: sessions stop automatically at 8 hours, with a warning 15 min before
   static const Duration maxRecordingDuration = Duration(hours: 8);
