@@ -50,7 +50,10 @@ class FeedbackService {
     );
 
     try {
-      final opened = await launchUrl(mail, mode: LaunchMode.externalApplication);
+      final opened = await launchUrl(
+        mail,
+        mode: LaunchMode.externalApplication,
+      );
       if (opened) return;
     } catch (e) {
       debugPrint('Feedback: no mail app took it ($e)');
@@ -60,10 +63,7 @@ class FeedbackService {
     // cannot be sent, hand them the share sheet with the address in the text
     // so they can send it however they like.
     await SharePlus.instance.share(
-      ShareParams(
-        text: 'To: $address\n\n$body',
-        subject: subject,
-      ),
+      ShareParams(text: 'To: $address\n\n$body', subject: subject),
     );
   }
 

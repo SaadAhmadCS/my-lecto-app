@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
-import '../../../../core/constants/app_constants.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../subjects/data/subject_dao.dart';
 import '../../../subjects/presentation/widgets/create_subject_sheet.dart';
@@ -208,8 +207,7 @@ class _RecordSubjectSheetState extends State<RecordSubjectSheet> {
             ),
             const SizedBox(height: 10),
             Text(
-              'Saves in ${AppConstants.defaultChunkDurationMinutes}-min chunks'
-              '  ·  Works offline with no signal',
+              'Saved as it records  ·  Works offline with no signal',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: AppColors.textMuted,

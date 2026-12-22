@@ -61,6 +61,11 @@ class PdfExportService {
     pdf.addPage(
       pw.MultiPage(
         pageFormat: PdfPageFormat.a4,
+        // The library stops at 20 pages unless told otherwise, and a long
+        // lecture with its transcript is well past that: the export just
+        // failed. 500 is a whole term of transcripts, and still catches a
+        // layout that never ends.
+        maxPages: 500,
         margin: const pw.EdgeInsets.fromLTRB(40, 36, 40, 36),
         header: (context) => context.pageNumber == 1
             ? _buildHeader(
@@ -104,6 +109,129 @@ class PdfExportService {
     return pdf.save();
   }
 
+  /// About a quarter of an A4 page of 11-point text.
+  ///
+  /// The PDF library moves a paragraph that does not fit on what is left of a
+  /// page onto the next page, whole. A paragraph longer than a page fits
+  /// nowhere, so it added pages until it gave up and the export failed: a long
+  /// summary, or a transcript the AI wrote as one paragraph. Pieces this size
+  /// always fit.
+  static const _pieceWords = 150;
+
+  static final _word = RegExp(r'\S+');
+
+  /// [text] in pieces of whole sentences, each short enough for any page.
+  /// Nothing is dropped; short text comes back as it was.
+  @visibleForTesting
+  static List<String> pieces(String text) {
+    if (_word.allMatches(text).length <= _pieceWords) return [text];
+
+    final out = <String>[];
+    var current = <String>[];
+    var count = 0;
+    void flush() {
+      if (current.isEmpty) return;
+      out.add(current.join(' '));
+      current = [];
+      count = 0;
+    }
+
+    for (final sentence in text.trim().split(RegExp(r'(?<=[.!?…])\s+'))) {
+      final words = sentence.split(RegExp(r'\s+'));
+      if (count > 0 && count + words.length > _pieceWords) flush();
+      if (words.length > _pieceWords) {
+        // One sentence longer than the piece: cut it between words.
+        for (var i = 0; i < words.length; i += _pieceWords) {
+          final end = i + _pieceWords < words.length
+              ? i + _pieceWords
+              : words.length;
+          out.add(words.sublist(i, end).join(' '));
+        }
+        continue;
+      }
+      current.add(sentence);
+      count += words.length;
+    }
+    flush();
+
+    // A bold stretch cut in two stays bold on both sides.
+    for (var i = 0; i < out.length - 1; i++) {
+      if ('**'.allMatches(out[i]).length.isOdd) {
+        out[i] = '${out[i]}**';
+        out[i + 1] = '**${out[i + 1]}';
+      }
+    }
+    return out;
+  }
+
+  /// [text] drawn by [first], and whatever is more than one piece carried on
+  /// beneath it, indented by [indent] to sit under the text rather than the
+  /// bullet or box.
+  static List<pw.Widget> _long(
+    String text,
+    pw.Widget Function(String piece) first, {
+    double indent = 0,
+    PdfColor? color,
+  }) {
+    final parts = pieces(text);
+    return [
+      first(parts.first),
+      for (final part in parts.skip(1))
+        pw.Padding(
+          padding: pw.EdgeInsets.only(left: indent, bottom: 4),
+          child: color == null
+              ? _parseRichText(part)
+              : pw.Text(
+                  part.replaceAll('**', ''),
+                  style: pw.TextStyle(
+                    fontSize: 11,
+                    lineSpacing: 2,
+                    color: color,
+                  ),
+                ),
+        ),
+    ];
+  }
+
+  /// A dated line, with long details carried on beneath it.
+  static List<pw.Widget> _datedItems(
+    DateTime? date,
+    String title,
+    String? details,
+    PdfColor ink,
+  ) {
+    final parts = details == null ? const <String>[] : pieces(details);
+    return [
+      _datedItem(date, title, parts.isEmpty ? null : parts.first, ink),
+      for (final part in parts.skip(1))
+        pw.Padding(
+          padding: const pw.EdgeInsets.only(left: 62, bottom: 4),
+          child: pw.Text(
+            part,
+            style: pw.TextStyle(fontSize: 9.5, color: _muted),
+          ),
+        ),
+    ];
+  }
+
+  /// A line of markdown, as one line or several if it is too long for a page.
+  ///
+  /// The rest of a long quote stays a quote; the rest of a long bullet carries
+  /// on as a paragraph under it.
+  static List<String> _splitLong(String raw) {
+    final line = raw.trim();
+    if (line.startsWith('|') || line.startsWith('#')) return [raw];
+    const prefixes = ['- [ ] ', '- [x] ', '* [ ] ', '* [x] ', '> ', '- ', '* '];
+    final prefix = prefixes.firstWhere(line.startsWith, orElse: () => '');
+    final parts = pieces(line.substring(prefix.length));
+    if (parts.length == 1) return [raw];
+    final rest = prefix == '> ' ? '> ' : '';
+    return [
+      '$prefix${parts.first}',
+      for (final part in parts.skip(1)) '$rest$part',
+    ];
+  }
+
   static List<pw.Widget> _structured(ParsedNotes notes) {
     final out = <pw.Widget>[];
 
@@ -130,7 +258,12 @@ class PdfExportService {
               ),
               pw.SizedBox(height: 6),
               for (final item in notes.important)
-                _bulletLine(item.replaceAll('**', ''), PdfColors.white),
+                ..._long(
+                  item.replaceAll('**', ''),
+                  (piece) => _bulletLine(piece, PdfColors.white),
+                  indent: 11,
+                  color: PdfColors.white,
+                ),
             ],
           ),
         ),
@@ -140,10 +273,19 @@ class PdfExportService {
     if (notes.summary != null) {
       out.add(
         _block('Summary', _coralTint, _coral, [
-          pw.Text(
-            notes.summary!,
-            style: pw.TextStyle(fontSize: 11, lineSpacing: 3, color: _ink),
-          ),
+          for (final paragraph in notes.summary!.split('\n'))
+            for (final piece in pieces(paragraph))
+              pw.Padding(
+                padding: const pw.EdgeInsets.only(bottom: 4),
+                child: pw.Text(
+                  piece,
+                  style: pw.TextStyle(
+                    fontSize: 11,
+                    lineSpacing: 3,
+                    color: _ink,
+                  ),
+                ),
+              ),
         ]),
       );
     }
@@ -152,14 +294,18 @@ class PdfExportService {
       out.add(
         _block('Assignments', _pinkTint, _pinkInk, [
           for (final a in notes.assignments)
-            _checkItem(
+            ..._long(
               a.text,
-              done: a.done,
-              sub: [
-                if (a.due != null) 'Due ${_date(a.due!)}',
-                ?a.details,
-              ].join(' · '),
-              accent: _pinkInk,
+              (piece) => _checkItem(
+                piece,
+                done: a.done,
+                sub: [
+                  if (a.due != null) 'Due ${_date(a.due!)}',
+                  ?a.details,
+                ].join(' · '),
+                accent: _pinkInk,
+              ),
+              indent: 18,
             ),
         ]),
       );
@@ -169,7 +315,7 @@ class PdfExportService {
       out.add(
         _block('Quizzes & exams', _skyTint, _skyInk, [
           for (final q in notes.quizzes)
-            _datedItem(q.date, q.title, q.details, _skyInk),
+            ..._datedItems(q.date, q.title, q.details, _skyInk),
         ]),
       );
     }
@@ -197,7 +343,12 @@ class PdfExportService {
               ),
               pw.SizedBox(height: 6),
               for (final item in notes.examHints)
-                _bulletLine(item.replaceAll('**', ''), PdfColors.white),
+                ..._long(
+                  item.replaceAll('**', ''),
+                  (piece) => _bulletLine(piece, PdfColors.white),
+                  indent: 11,
+                  color: PdfColors.white,
+                ),
             ],
           ),
         ),
@@ -208,7 +359,11 @@ class PdfExportService {
       out.add(
         _block('Tasks', _mintTint, _mintInk, [
           for (final t in notes.tasks)
-            _checkItem(t.text, done: t.done, accent: _mintInk),
+            ..._long(
+              t.text,
+              (piece) => _checkItem(piece, done: t.done, accent: _mintInk),
+              indent: 18,
+            ),
         ]),
       );
     }
@@ -217,24 +372,28 @@ class PdfExportService {
       out.add(
         _block('Key concepts', _lavTint, _lavInk, [
           for (var i = 0; i < notes.concepts.length; i++)
-            pw.Padding(
-              padding: const pw.EdgeInsets.only(bottom: 6),
-              child: pw.Row(
-                crossAxisAlignment: pw.CrossAxisAlignment.start,
-                children: [
-                  pw.SizedBox(
-                    width: 18,
-                    child: pw.Text(
-                      '${i + 1}.',
-                      style: pw.TextStyle(
-                        fontSize: 11,
-                        fontWeight: pw.FontWeight.bold,
-                        color: _lavInk,
+            ..._long(
+              notes.concepts[i],
+              indent: 18,
+              (piece) => pw.Padding(
+                padding: const pw.EdgeInsets.only(bottom: 6),
+                child: pw.Row(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.SizedBox(
+                      width: 18,
+                      child: pw.Text(
+                        '${i + 1}.',
+                        style: pw.TextStyle(
+                          fontSize: 11,
+                          fontWeight: pw.FontWeight.bold,
+                          color: _lavInk,
+                        ),
                       ),
                     ),
-                  ),
-                  pw.Expanded(child: _parseRichText(notes.concepts[i])),
-                ],
+                    pw.Expanded(child: _parseRichText(piece)),
+                  ],
+                ),
               ),
             ),
         ]),
@@ -245,7 +404,11 @@ class PdfExportService {
       out.add(
         _block('Other dates', _creamTint, _creamInk, [
           for (final d in notes.deadlines)
-            _datedItem(d.date, d.description, null, _creamInk),
+            ..._long(
+              d.description,
+              (piece) => _datedItem(d.date, piece, null, _creamInk),
+              indent: 62,
+            ),
         ]),
       );
     }
@@ -505,7 +668,7 @@ class PdfExportService {
     PdfColor mainColor, {
     bool isTranscript = false,
   }) {
-    final lines = text.split('\n');
+    final lines = [for (final line in text.split('\n')) ..._splitLong(line)];
     final widgets = <pw.Widget>[];
 
     List<List<String>> currentTable = [];
@@ -743,18 +906,31 @@ class PdfExportService {
     DateTime? date,
     String? title,
   }) {
-    final parts = ['Lecto'];
-    if (subjectName != null && subjectName.isNotEmpty) {
-      parts.add(subjectName.replaceAll(' ', ''));
+    // Every lecture is called "Recording 22/12 5:27" until it is renamed. A
+    // slash makes a folder of the name and a colon is refused by Android's
+    // Downloads, so the save failed for a lecture nobody had renamed.
+    String clean(String text, int most) {
+      final kept = text
+          .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]+'), '-')
+          .replaceAll(RegExp(r'\s+'), '')
+          .replaceAll(RegExp(r'-{2,}'), '-')
+          .replaceAll(RegExp(r'^[-.]+|[-.]+$'), '');
+      final letters = kept.runes.toList();
+      return letters.length <= most
+          ? kept
+          : String.fromCharCodes(letters.take(most));
     }
+
+    final parts = ['Lecto'];
+    final subject = clean(subjectName ?? '', 40);
+    if (subject.isNotEmpty) parts.add(subject);
     if (date != null) {
       parts.add(
         '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}',
       );
     }
-    if (title != null && title.isNotEmpty) {
-      parts.add(title.replaceAll(' ', ''));
-    }
+    final named = clean(title ?? '', 60);
+    if (named.isNotEmpty) parts.add(named);
     return '${parts.join('_')}.pdf';
   }
 

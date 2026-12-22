@@ -59,6 +59,8 @@ class HandoffBundle {
             // Set when the subject came from a class, so the website can tell
             // a shared subject from one somebody added for themselves.
             'fromClass': s['class_subject_id'] != null,
+            // The semester it was filed away with, once that one is over.
+            'endedAs': s['ended_as'],
           },
       ],
 

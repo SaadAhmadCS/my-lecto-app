@@ -1,7 +1,10 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:my_lecto/core/errors/error_messages.dart';
+import 'package:my_lecto/features/class_space/data/class_server.dart';
 import 'package:my_lecto/features/handoff/data/handoff_bundle.dart';
+import 'package:my_lecto/features/handoff/data/handoff_service.dart';
 import 'package:my_lecto/features/handoff/data/handoff_crypto.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:my_lecto/features/recording/data/local/recording_database.dart';
@@ -40,12 +43,16 @@ void main() {
 
     test('the id is the same however the code is typed', () {
       expect(HandoffCrypto.idFor('T7KQ2MXD'), HandoffCrypto.idFor('t7kq2mxd'));
-      expect(HandoffCrypto.idFor('T7KQ2MXD'), HandoffCrypto.idFor(' T7KQ2MXD '));
+      expect(
+        HandoffCrypto.idFor('T7KQ2MXD'),
+        HandoffCrypto.idFor(' T7KQ2MXD '),
+      );
     });
 
     test('two codes never share an id', () {
       final ids = {
-        for (var i = 0; i < 300; i++) HandoffCrypto.idFor(HandoffCrypto.newCode()),
+        for (var i = 0; i < 300; i++)
+          HandoffCrypto.idFor(HandoffCrypto.newCode()),
       };
       expect(ids.length, 300);
     });
@@ -58,7 +65,10 @@ void main() {
       expect(text, isNot(contains('T7KQ2MXD')));
       expect(text, isNot(contains('hello')));
       expect(text, isNot(contains('world')));
-      expect(sealed.keys, containsAll(['v', 'enc', 'kdf', 'salt', 'nonce', 'body']));
+      expect(
+        sealed.keys,
+        containsAll(['v', 'enc', 'kdf', 'salt', 'nonce', 'body']),
+      );
     });
 
     test('opens with the right code', () {
@@ -154,29 +164,42 @@ void main() {
 
     Future<void> subject(String id, String name, {String? classId}) =>
         db.insert('subjects', {
-          'id': id, 'name': name, 'color': '#6366F1',
+          'id': id,
+          'name': name,
+          'color': '#6366F1',
           'created_at': '2026-10-01T00:00:00.000',
           'updated_at': '2026-10-01T00:00:00.000',
           'class_subject_id': classId,
         });
 
-    Future<void> lecture(String id, String subjectId, String title,
-            {String? notes, String? transcript}) =>
-        db.insert('recordings', {
-          'id': id, 'subject_id': subjectId, 'title': title,
-          'total_duration_ms': 4980000,
-          'created_at': '2026-10-01T09:00:00.000',
-          'updated_at': '2026-10-01T09:00:00.000',
-          'notes_markdown': notes,
-          'transcript_markdown': transcript,
-        });
+    Future<void> lecture(
+      String id,
+      String subjectId,
+      String title, {
+      String? notes,
+      String? transcript,
+    }) => db.insert('recordings', {
+      'id': id,
+      'subject_id': subjectId,
+      'title': title,
+      'total_duration_ms': 4980000,
+      'created_at': '2026-10-01T09:00:00.000',
+      'updated_at': '2026-10-01T09:00:00.000',
+      'notes_markdown': notes,
+      'transcript_markdown': transcript,
+    });
 
     test('carries subjects, the timetable and lectures with notes', () async {
       await subject('s1', 'Databases', classId: 'cls-1');
       await subject('s2', 'My own revision');
       await db.insert('timetable_slots', {
-        'id': 't1', 'subject_id': 's1', 'weekday': 3, 'start_minute': 510,
-        'end_minute': 600, 'room': 'F-11', 'created_at': '2026-10-01T00:00:00.000',
+        'id': 't1',
+        'subject_id': 's1',
+        'weekday': 3,
+        'start_minute': 510,
+        'end_minute': 600,
+        'room': 'F-11',
+        'created_at': '2026-10-01T00:00:00.000',
       });
       await lecture('r1', 's1', 'Normal forms', notes: '## Summary\nYes.');
 
@@ -187,31 +210,43 @@ void main() {
       expect((bundle['slots'] as List).length, 1);
       expect((bundle['lectures'] as List).length, 1);
 
-      final mine = (bundle['subjects'] as List)
-          .firstWhere((s) => s['name'] == 'My own revision');
-      expect(mine['fromClass'], isFalse,
-          reason: 'a subject somebody added themselves is not a class one');
-      final theirs = (bundle['subjects'] as List)
-          .firstWhere((s) => s['name'] == 'Databases');
+      final mine = (bundle['subjects'] as List).firstWhere(
+        (s) => s['name'] == 'My own revision',
+      );
+      expect(
+        mine['fromClass'],
+        isFalse,
+        reason: 'a subject somebody added themselves is not a class one',
+      );
+      final theirs = (bundle['subjects'] as List).firstWhere(
+        (s) => s['name'] == 'Databases',
+      );
       expect(theirs['fromClass'], isTrue);
     });
 
-    test('leaves out a lecture with no notes, which has nothing to study',
-        () async {
-      await subject('s1', 'Databases');
-      await lecture('r1', 's1', 'Has notes', notes: '## Summary\nYes.');
-      await lecture('r2', 's1', 'Still waiting for notes');
-      await lecture('r3', 's1', 'Empty notes', notes: '   ');
+    test(
+      'leaves out a lecture with no notes, which has nothing to study',
+      () async {
+        await subject('s1', 'Databases');
+        await lecture('r1', 's1', 'Has notes', notes: '## Summary\nYes.');
+        await lecture('r2', 's1', 'Still waiting for notes');
+        await lecture('r3', 's1', 'Empty notes', notes: '   ');
 
-      final bundle = await HandoffBundle.build();
-      final titles = [for (final l in bundle['lectures'] as List) l['title']];
-      expect(titles, ['Has notes']);
-    });
+        final bundle = await HandoffBundle.build();
+        final titles = [for (final l in bundle['lectures'] as List) l['title']];
+        expect(titles, ['Has notes']);
+      },
+    );
 
     test('never carries a transcript', () async {
       await subject('s1', 'Databases');
-      await lecture('r1', 's1', 'With one',
-          notes: '## Summary\nKept.', transcript: 'SECRET ROOM TALK');
+      await lecture(
+        'r1',
+        's1',
+        'With one',
+        notes: '## Summary\nKept.',
+        transcript: 'SECRET ROOM TALK',
+      );
 
       final text = await HandoffBundle.json();
       expect(text, contains('Kept.'));
@@ -236,18 +271,25 @@ void main() {
       expect(about.bytes, greaterThan(0));
     });
 
-    test('an empty phone makes an empty bundle rather than falling over',
-        () async {
-      final bundle = await HandoffBundle.build();
-      expect(bundle['lectures'], isEmpty);
-      expect(bundle['subjects'], isEmpty);
-      expect(HandoffBundle.describe(bundle).lectures, 0);
-    });
+    test(
+      'an empty phone makes an empty bundle rather than falling over',
+      () async {
+        final bundle = await HandoffBundle.build();
+        expect(bundle['lectures'], isEmpty);
+        expect(bundle['subjects'], isEmpty);
+        expect(HandoffBundle.describe(bundle).lectures, 0);
+      },
+    );
 
     test('a whole bundle survives the round trip', () async {
       await subject('s1', 'Databases');
-      await lecture('r1', 's1', 'Normal forms',
-          notes: '## Summary\nNormalisation — café 日本語 🎓\n\n## Tasks\n- [ ] Read');
+      await lecture(
+        'r1',
+        's1',
+        'Normal forms',
+        notes:
+            '## Summary\nNormalisation — café 日本語 🎓\n\n## Tasks\n- [ ] Read',
+      );
 
       final code = HandoffCrypto.newCode();
       final sealed = HandoffCrypto.seal(code, await HandoffBundle.json());
@@ -272,6 +314,25 @@ void main() {
       final bytes = utf8.encode(jsonEncode(sealed)).length;
       expect(bytes, lessThan(8 * 1024 * 1024));
       expect(HandoffBundle.size(bytes), isNotEmpty);
+    });
+
+    test('with no way to the server, says so in a sentence', () async {
+      // It used to reach for a connection nothing had opened, so everybody
+      // who had never touched the class screens got "You must initialize the
+      // supabase instance" printed on their phone. A build with no server
+      // (the dev build, or a test) is the same path.
+      Object? failure;
+      try {
+        await const HandoffService().send();
+      } catch (e) {
+        failure = e;
+      }
+
+      expect(failure, isA<ClassError>());
+      final shown = ErrorMessages.from(failure!, action: 'send your notes');
+      expect(shown, isNot(contains('initialize')));
+      expect(shown, isNot(contains('Exception')));
+      expect(shown, contains('server'));
     });
   });
 }

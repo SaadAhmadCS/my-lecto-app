@@ -22,8 +22,11 @@ class AppVersion {
 
   /// "1.3.1 (7)" — what a bug report needs, because two builds can share a
   /// version name while only one of them has the fix.
-  static String get full =>
-      _build.isEmpty ? _name : '$_name ($_build)';
+  static String get full => _build.isEmpty ? _name : '$_name ($_build)';
+
+  /// "lecto@1.3.4+10" — how crash reports name the build they came from.
+  static String get release =>
+      'lecto@$_name${_build.isEmpty ? '' : '+$_build'}';
 
   /// Read it once. Safe to call from anywhere, any number of times.
   static Future<String> load() async {

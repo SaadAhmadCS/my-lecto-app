@@ -9,16 +9,14 @@ import 'core/di/service_locator.dart';
 import 'core/errors/app_error_handler.dart';
 import 'core/permissions/permission_service.dart';
 import 'core/routes/app_router.dart';
-import 'core/services/foreground_recording_service.dart';
 import 'core/services/notification_service.dart';
 import 'core/telemetry/data_consent.dart';
 import 'core/telemetry/telemetry.dart';
 import 'core/telemetry/crash_reporting.dart';
 import 'core/telemetry/daily_report.dart';
-import 'features/class_space/data/class_server.dart';
-import 'features/class_space/data/class_populator.dart';
+import 'features/class_space/data/class_offers.dart';
 import 'features/class_space/data/enrolment_store.dart';
-import 'features/class_space/services/class_arrivals.dart';
+import 'features/class_space/services/class_sync.dart';
 import 'features/class_space/services/push_service.dart';
 import 'core/telemetry/telemetry_events.dart';
 import 'features/onboarding/data/onboarding_state.dart';
@@ -28,6 +26,7 @@ import 'core/update/update_prompt.dart';
 import 'features/recording/data/local/recording_dao.dart';
 import 'features/recording/data/local/recording_feed.dart';
 import 'features/recording/data/services/audio_recorder_service.dart';
+import 'features/recording/data/services/recording_keep_alive.dart';
 import 'features/recording/data/services/photo_capture_service.dart';
 import 'features/recording/data/services/recording_recovery_service.dart';
 import 'features/recording/data/services/storage_monitor_service.dart';
@@ -42,8 +41,6 @@ import 'shared/widgets/launch_intro.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   AppErrorHandler.install();
-
-  ForegroundRecordingService.init();
 
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
@@ -60,6 +57,7 @@ void main() async {
   // frame because the app is drawn differently either way; the server it
   // talks to is started later, and only for somebody who has a class.
   await EnrolmentStore.read();
+  await ClassOffers.read();
 
   // First run goes through onboarding, which is where the microphone, the
   // reminders and the consent question are explained before being asked for.
@@ -75,6 +73,7 @@ void main() async {
   final notifications = sl<NotificationService>();
   void handleTap(String payload) => _handleNotificationTap(router, payload);
   notifications.onTapped = handleTap;
+  PushService.onTapped = handleTap;
 
   // Opened by tapping a notification: that tap is a request — "record my
   // class" — so skip the intro rather than make it wait.
@@ -108,6 +107,10 @@ void main() async {
 /// Look for a newer build and offer it, well after the app is usable.
 Future<void> _offerUpdate() async {
   await Future<void>.delayed(const Duration(seconds: 6));
+  // Not over a lecture being recorded: a dialog on top of the recorder is one
+  // mistaken tap away from leaving it. Settings still shows the update, and
+  // the next launch offers it again.
+  if (sl<AudioRecorderService>().isRecording) return;
   final update = await UpdateChecker().check();
   if (update == null) return;
 
@@ -121,8 +124,6 @@ Future<void> _offerUpdate() async {
 /// Ordered by what the person would miss first: a recording that was cut off
 /// mid-lecture, then the class, then the housekeeping.
 Future<void> _afterFirstFrame() async {
-  final notifications = sl<NotificationService>();
-
   unawaited(_recoverInterruptedRecordings());
 
   // Reminders are rebuilt at every launch, so they track the timetable and
@@ -140,20 +141,12 @@ Future<void> _afterFirstFrame() async {
 
   // Nothing here runs for somebody who is not in a class, which is most
   // people who install Lecto — including starting the server at all.
-  if (EnrolmentStore.hasAnyClass) {
-    unawaited(
-      ClassServer.init().then((_) async {
-        // The class fills the app in: approvals, the timetable, and whatever
-        // was published overnight. Not a push — it happens on opening — but
-        // it is what makes a deadline visible rather than stumbled on.
-        final arrived = await const ClassPopulator().run();
-        if (arrived.anything) {
-          await ClassArrivals.tell(arrived, notifications: notifications);
-        }
-        await PushService(notifications: notifications).start();
-      }),
-    );
-  }
+  //
+  // The class fills the app in: approvals, the timetable, and whatever was
+  // published overnight. Not a push — it happens on opening — but it is what
+  // makes a deadline visible rather than stumbled on.
+  unawaited(sl<ClassSync>().run(tell: true));
+  _whenBack();
 
   // A sideloaded app has no store to tell anyone a fix exists, so it asks.
   // Once a day at most, and once per version.
@@ -170,11 +163,30 @@ Future<void> _afterFirstFrame() async {
   );
 }
 
+/// Look again when the app comes back to the front.
+///
+/// Android keeps an app alive for days, so "at launch" can be last Tuesday.
+void _whenBack() {
+  // Kept for as long as the app runs, which is as long as it is wanted.
+  AppLifecycleListener(
+    onResume: () {
+      unawaited(sl<ClassSync>().runIfStale());
+      unawaited(sl<StudyReminderService>().reschedule());
+    },
+  );
+}
+
 void _handleNotificationTap(GoRouter router, String payload) {
   if (payload == PushService.classPayload) {
     // There is no class feed to open. What a CR posts lands in Tasks, which
     // is where somebody who tapped "Assignment 3 — due Monday" expects to be.
     router.go(AppRoutes.tasks);
+  } else if (payload == PushService.offersPayload) {
+    // "BCS-7A has 6 new subjects": the list to pick them from.
+    router.push(AppRoutes.classJoin);
+  } else if (payload == PushService.newsPayload) {
+    // Something to know rather than do, and Home is where the class's news is.
+    router.go(AppRoutes.home);
   } else if (payload == StudyReminderService.payload) {
     // "Go over today" — the lectures list is where that starts.
     unawaited(Telemetry.i.record(Ev.studyReminderTapped));
@@ -218,7 +230,12 @@ Future<void> _startClass(GoRouter router, String slotId) async {
 /// Finish recordings cut off by an app kill or crash, and tell the user.
 Future<void> _recoverInterruptedRecordings() async {
   try {
-    final recovered = await sl<RecordingRecoveryService>().recoverInterrupted();
+    // Android opened a second copy of the app while the first is recording:
+    // nothing here is cut off, and the files are still being written.
+    if (await const RecordingKeepAlive().recordingElsewhere()) return;
+    final recovered = await sl<RecordingRecoveryService>().recoverInterrupted(
+      activeId: sl<AudioRecorderService>().currentRecordingId,
+    );
     if (recovered.isEmpty) return;
 
     final notifications = sl<NotificationService>();
@@ -228,11 +245,13 @@ Future<void> _recoverInterruptedRecordings() async {
       await notifications.showRecordingUpdate(
         recordingId: recording.recordingId,
         title: 'Recording saved: ${recording.title}',
+        // Only the phone can end a recording like this, and it does it again
+        // until its battery saving is told to leave Lecto alone.
         body:
-            'The app closed while recording. '
-            '${minutes < 1 ? 'Less than a minute' : '$minutes min'} of audio '
-            'was saved'
-            '${recording.lostEnd ? '; the last part before it closed could not be saved.' : '.'}',
+            'Lecto was closed while recording. Everything up to then is '
+            'saved (${minutes < 1 ? '${recording.duration.inSeconds} seconds' : '$minutes min'}). '
+            'If this happens again, set Lecto’s battery use to Unrestricted '
+            'in the phone’s settings.',
       );
     }
   } catch (e, stack) {
@@ -298,12 +317,20 @@ class MyLectoApp extends StatelessWidget {
             // simply holding at the largest size that still reads properly.
             minScaleFactor: 0.85,
             maxScaleFactor: 1.3,
-            child: Stack(
-              children: [
-                if (child != null) Positioned.fill(child: child),
-                RecordingMiniBar(router: router),
-                if (showIntro) const Positioned.fill(child: LaunchIntro()),
-              ],
+            // Dark status-bar icons on the light app, under every screen.
+            // Without it, a screen with no app bar of its own kept whatever
+            // style Android started with: after a recording brought Lecto
+            // back, that was white icons on a white page. Screens that set
+            // their own (the app bar, the intro) still win.
+            child: AnnotatedRegion<SystemUiOverlayStyle>(
+              value: SystemUiOverlayStyle.dark,
+              child: Stack(
+                children: [
+                  if (child != null) Positioned.fill(child: child),
+                  RecordingMiniBar(router: router),
+                  if (showIntro) const Positioned.fill(child: LaunchIntro()),
+                ],
+              ),
             ),
           ),
         ),

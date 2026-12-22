@@ -50,14 +50,19 @@ void main() {
       db.query(
         'recordings',
         columns: ['id', 'notes_markdown'],
-        where: 'subject_id = ? AND date(created_at) = ? AND from_note_id IS NULL',
+        where:
+            'subject_id = ? AND date(created_at) = ? AND from_note_id IS NULL',
         whereArgs: [subject, day],
       );
 
   group('a lecture this phone already has', () {
     test('is found, although the two dates are written differently', () async {
       // The phone writes a full timestamp; the server sends a plain date.
-      await recorded('mine', at: '2026-09-28T09:00:00.000', notes: '## Summary');
+      await recorded(
+        'mine',
+        at: '2026-09-28T09:00:00.000',
+        notes: '## Summary',
+      );
       final found = await alreadyMine('s1', '2026-09-28');
       expect(found, hasLength(1));
       expect(found.first['id'], 'mine');
@@ -78,23 +83,35 @@ void main() {
     });
 
     test('is not confused with another subject on the same day', () async {
-      await recorded('other', subject: 's2', at: '2026-09-28T09:00:00.000', notes: 'x');
+      await recorded(
+        'other',
+        subject: 's2',
+        at: '2026-09-28T09:00:00.000',
+        notes: 'x',
+      );
       expect(await alreadyMine('s1', '2026-09-28'), isEmpty);
     });
 
     test('ignores one the class already delivered', () async {
       // That case is handled earlier, by from_note_id, and matching it here
       // would adopt a row that is already adopted.
-      await recorded('fromClass', at: '2026-09-28T09:00:00.000',
-          notes: 'x', fromPost: 'post-1');
+      await recorded(
+        'fromClass',
+        at: '2026-09-28T09:00:00.000',
+        notes: 'x',
+        fromPost: 'post-1',
+      );
       expect(await alreadyMine('s1', '2026-09-28'), isEmpty);
     });
   });
 
   group('what happens to it', () {
     test('notes somebody wrote themselves are left alone', () async {
-      await recorded('mine', at: '2026-09-28T09:00:00.000',
-          notes: '# My own notes');
+      await recorded(
+        'mine',
+        at: '2026-09-28T09:00:00.000',
+        notes: '# My own notes',
+      );
       final found = await alreadyMine('s1', '2026-09-28');
       final theirs = (found.first['notes_markdown'] as String?)?.trim();
       // The populator stops here: their notes stay theirs, and the class's
@@ -122,8 +139,11 @@ void main() {
       final after = (await db.query('recordings')).single;
       expect(after['notes_markdown'], contains('From the class'));
       expect(after['from_note_id'], 'post-1');
-      expect(await db.query('recordings'), hasLength(1),
-          reason: 'still one lecture, not two');
+      expect(
+        await db.query('recordings'),
+        hasLength(1),
+        reason: 'still one lecture, not two',
+      );
     });
 
     test('an empty string counts as no notes, not as notes', () async {
@@ -138,15 +158,31 @@ void main() {
     test('sixteen lectures arrive and nothing is duplicated', () async {
       // His real shape: every lecture recorded by him, all with notes.
       const days = [
-        '2026-09-22', '2026-09-22', '2026-09-23', '2026-09-23', '2026-09-23',
-        '2026-09-28', '2026-09-28', '2026-09-28', '2026-09-28', '2026-09-29',
-        '2026-09-29', '2026-09-30', '2026-09-30', '2026-10-02', '2026-10-02',
+        '2026-09-22',
+        '2026-09-22',
+        '2026-09-23',
+        '2026-09-23',
+        '2026-09-23',
+        '2026-09-28',
+        '2026-09-28',
+        '2026-09-28',
+        '2026-09-28',
+        '2026-09-29',
+        '2026-09-29',
+        '2026-09-30',
+        '2026-09-30',
+        '2026-10-02',
+        '2026-10-02',
         '2026-10-02',
       ];
       for (var i = 0; i < days.length; i++) {
         final minute = i.toString().padLeft(2, '0');
-        await recorded('r$i', subject: 's${i % 10}',
-            at: '${days[i]}T09:$minute:00.000', notes: '## Summary\n$i');
+        await recorded(
+          'r$i',
+          subject: 's${i % 10}',
+          at: '${days[i]}T09:$minute:00.000',
+          notes: '## Summary\n$i',
+        );
       }
       expect(await db.query('recordings'), hasLength(16));
 

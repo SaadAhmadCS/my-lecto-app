@@ -9,6 +9,7 @@ import '../../../../core/theme/app_colors.dart';
 import '../../../../shared/widgets/empty_state.dart';
 import '../../../../core/ui/motion.dart';
 import '../../../../core/theme/app_spacing.dart';
+import '../../../../core/utils/local_changes.dart';
 import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../recording/data/services/recording_deletion_service.dart';
@@ -23,7 +24,8 @@ class TranscriptsScreen extends StatefulWidget {
   State<TranscriptsScreen> createState() => _TranscriptsScreenState();
 }
 
-class _TranscriptsScreenState extends State<TranscriptsScreen> {
+class _TranscriptsScreenState extends State<TranscriptsScreen>
+    with ReloadsOnChange {
   late final RecordingFeed _feed = context.read<RecordingFeed>();
   late final RecordingDeletionService _deleter = RecordingDeletionService(
     dao: context.read<RecordingDao>(),
@@ -44,8 +46,12 @@ class _TranscriptsScreenState extends State<TranscriptsScreen> {
 
   int get _awaitingCount => _recordings.where(_isAwaiting).length;
 
+  /// The filter only counts while something matches it. Sending the last one
+  /// to your AI used to leave a blank list with no chips left to undo it.
+  bool get _filtering => _onlyAwaiting && _awaitingCount > 0;
+
   List<Map<String, dynamic>> get _visibleRecordings =>
-      _onlyAwaiting ? _recordings.where(_isAwaiting).toList() : _recordings;
+      _filtering ? _recordings.where(_isAwaiting).toList() : _recordings;
 
   @override
   void initState() {
@@ -53,11 +59,20 @@ class _TranscriptsScreenState extends State<TranscriptsScreen> {
     _loadRecordings();
   }
 
-  Future<void> _loadRecordings() async {
-    setState(() {
-      _isLoading = true;
-      _error = null;
-    });
+  /// A lecture deleted, renamed or given notes on its own page, or one that
+  /// arrived from the class, is shown as it is now when you come back. This
+  /// list used to be read once, so a deleted lecture stayed on it and opened
+  /// as an empty page.
+  @override
+  Future<void> reload() => _loadRecordings(quietly: true);
+
+  Future<void> _loadRecordings({bool quietly = false}) async {
+    if (!quietly) {
+      setState(() {
+        _isLoading = true;
+        _error = null;
+      });
+    }
 
     try {
       final recordings = await _feed.list();
@@ -66,9 +81,12 @@ class _TranscriptsScreenState extends State<TranscriptsScreen> {
       setState(() {
         _recordings = _sort.apply(recordings);
         _isLoading = false;
+        _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
+      // A list already on screen stays there; one failed re-read is not worth
+      // replacing it with an error.
+      if (!mounted || (quietly && _recordings.isNotEmpty)) return;
       setState(() {
         _error = ErrorMessages.from(e);
         _isLoading = false;
@@ -144,20 +162,23 @@ class _TranscriptsScreenState extends State<TranscriptsScreen> {
         AppSpacing.base,
         0,
       ),
-      child: Row(
+      // Wraps rather than runs off the edge: with large text, or on a small
+      // phone, the two chips do not fit on one line.
+      child: Wrap(
+        spacing: AppSpacing.sm,
+        runSpacing: AppSpacing.xs,
         children: [
           ChoiceChip(
             label: const Text('All'),
-            selected: !_onlyAwaiting,
+            selected: !_filtering,
             selectedColor: AppColors.primary,
             onSelected: (_) => setState(() => _onlyAwaiting = false),
           ),
-          const SizedBox(width: AppSpacing.sm),
           ChoiceChip(
             // No avatar: a selected chip already draws a checkmark there, and
             // the two icons collide.
             label: Text('Needs your AI · $_awaitingCount'),
-            selected: _onlyAwaiting,
+            selected: _filtering,
             selectedColor: AppColors.primary,
             onSelected: (_) => setState(() => _onlyAwaiting = true),
           ),
@@ -173,7 +194,13 @@ class _TranscriptsScreenState extends State<TranscriptsScreen> {
       color: AppColors.primary,
       onRefresh: _loadRecordings,
       child: ListView.separated(
-        padding: const EdgeInsets.all(AppSpacing.base),
+        // Room under the last card for the dock that floats over the tabs.
+        padding: const EdgeInsets.fromLTRB(
+          AppSpacing.base,
+          AppSpacing.base,
+          AppSpacing.base,
+          130,
+        ),
         itemCount: visible.length,
         separatorBuilder: (_, __) => const SizedBox(height: AppSpacing.sm),
         itemBuilder: (context, index) {
@@ -194,8 +221,12 @@ class _TranscriptsScreenState extends State<TranscriptsScreen> {
                 color: Colors.white,
               ),
             ),
+            // Deleted here, before the card is let go. Deleting after it had
+            // gone left an invisible gap in the list whenever the delete
+            // failed, and a lecture that was still there but not shown.
             confirmDismiss: (direction) async {
-              return await showDialog<bool>(
+              final messenger = ScaffoldMessenger.of(context);
+              final sure = await showDialog<bool>(
                 context: context,
                 builder: (context) => AlertDialog(
                   backgroundColor: AppColors.darkSurface,
@@ -220,33 +251,30 @@ class _TranscriptsScreenState extends State<TranscriptsScreen> {
                   ],
                 ),
               );
-            },
-            onDismissed: (direction) async {
+              if (sure != true) return false;
               try {
                 // Removes the rows, the audio on disk and any merged copy.
                 await _deleter.delete(id);
-                setState(() {
-                  // Remove by id: with a filter on, the visible index is not
-                  // the index into _recordings.
-                  _recordings.removeWhere((r) => r['id'] == id);
-                });
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Recording deleted')),
-                  );
-                }
+                messenger.showSnackBar(
+                  const SnackBar(content: Text('Recording deleted')),
+                );
+                return true;
               } catch (e) {
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        ErrorMessages.from(e, action: 'delete the recording'),
-                      ),
+                messenger.showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      ErrorMessages.from(e, action: 'delete the recording'),
                     ),
-                  );
-                }
+                  ),
+                );
+                return false;
               }
             },
+            onDismissed: (direction) => setState(() {
+              // Remove by id: with a filter on, the visible index is not the
+              // index into _recordings.
+              _recordings.removeWhere((r) => r['id'] == id);
+            }),
             child: RecordingCard(
               recording: recording,
               onTap: () => _navigateToDetail(recording),

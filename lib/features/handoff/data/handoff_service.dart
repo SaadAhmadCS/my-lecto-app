@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../class_space/data/class_server.dart';
 import 'handoff_bundle.dart';
 import 'handoff_crypto.dart';
 
@@ -28,8 +28,7 @@ class Handoff {
   bool get expired => left == Duration.zero;
 
   /// "GMHA JV7H" — easier to read off a screen and type than eight in a row.
-  String get spaced =>
-      '${code.substring(0, 4)} ${code.substring(4)}';
+  String get spaced => '${code.substring(0, 4)} ${code.substring(4)}';
 }
 
 /// Sending your own notes to the laptop in front of you.
@@ -48,8 +47,6 @@ class HandoffService {
 
   static const _minutes = 30;
 
-  SupabaseClient get _client => Supabase.instance.client;
-
   /// Build, encrypt and upload. Returns the code to read off the screen.
   ///
   /// The expensive step is the key derivation — two hundred thousand rounds,
@@ -63,13 +60,21 @@ class HandoffService {
     final code = HandoffCrypto.newCode();
     final sealed = await compute(_seal, (code: code, json: json));
 
-    await _client.rpc(
-      'put_handoff',
-      params: {
-        'p_id': HandoffCrypto.idFor(code),
-        'p_payload': sealed,
-        'p_minutes': _minutes,
-      },
+    // Through the class server's front door: it starts the connection,
+    // signs the phone in (the upload is only open to a signed-in phone), gives
+    // up after a while rather than spinning, and turns a failure into a
+    // sentence. Going straight to the client, as this used to, failed for
+    // everybody who had never opened the class screens, because nothing had
+    // started the connection yet.
+    await ClassServer.ask(
+      (client, _) => client.rpc(
+        'put_handoff',
+        params: {
+          'p_id': HandoffCrypto.idFor(code),
+          'p_payload': sealed,
+          'p_minutes': _minutes,
+        },
+      ),
     );
 
     return Handoff(
@@ -83,7 +88,12 @@ class HandoffService {
   /// Take it back early, for somebody who changes their mind.
   Future<void> cancel(String code) async {
     try {
-      await _client.rpc('drop_handoff', params: {'p_id': HandoffCrypto.idFor(code)});
+      await ClassServer.ask(
+        (client, _) => client.rpc(
+          'drop_handoff',
+          params: {'p_id': HandoffCrypto.idFor(code)},
+        ),
+      );
     } catch (e) {
       // It expires by itself within the half hour either way, so a failure
       // here is not worth putting in front of anybody.

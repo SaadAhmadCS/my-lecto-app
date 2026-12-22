@@ -338,4 +338,57 @@ Important Points
       expect(updated, '## Tasks\n');
     });
   });
+  group('the transcript never leaves with the notes', () {
+    const notes =
+        '## Summary\nPackets and routers.\n\n'
+        '## Tasks\n- [ ] Read chapter 5';
+
+    test('a plain Transcript heading and everything under it', () {
+      final out = NotesParser.withoutTranscript(
+        '$notes\n\n## Transcript\nGood morning everyone.\nToday, routing.',
+      );
+      expect(out, notes);
+    });
+
+    test('"Full transcript", bold, or a bare line with a colon', () {
+      for (final heading in [
+        '## Full Transcript',
+        '**Transcript**',
+        'Transcript:',
+        '### 7. Lecture transcript',
+      ]) {
+        final out = NotesParser.withoutTranscript(
+          '$notes\n\n$heading\nGood morning everyone.',
+        );
+        expect(out, notes, reason: heading);
+        expect(out, isNot(contains('Good morning')), reason: heading);
+      }
+    });
+
+    test('an unknown heading inside it is still the transcript', () {
+      final out = NotesParser.withoutTranscript(
+        '$notes\n\n## Transcript\nPart one.\n\n## Part 2\nThe teacher went on.',
+      );
+      expect(out, notes);
+    });
+
+    test('a section Lecto knows, after it, comes back', () {
+      final out = NotesParser.withoutTranscript(
+        '## Transcript\nGood morning.\n\n$notes',
+      );
+      expect(out.trim(), notes);
+      expect(NotesParser.parse(out).tasks.single.text, 'Read chapter 5');
+    });
+
+    test('notes with no transcript are not touched', () {
+      expect(NotesParser.withoutTranscript(notes), notes);
+    });
+
+    test('a topic in the lecture notes that mentions a transcript stays', () {
+      const guide =
+          '## Study Guide\n### Reading a transcript of a TCP session\n'
+          'Look at the SYN first.';
+      expect(NotesParser.withoutTranscript(guide), guide);
+    });
+  });
 }

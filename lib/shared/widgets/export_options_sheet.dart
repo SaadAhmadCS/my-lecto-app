@@ -65,16 +65,22 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
     final bytes = await _build();
     if (bytes == null) return _done();
 
-    final saved = await PdfExportService.saveToDownloads(bytes, _filename);
-    if (saved) {
-      navigator.pop();
-      messenger.showSnackBar(
-        SnackBar(content: Text('Saved to Downloads · $_filename')),
-      );
-    } else {
-      // Older Android: hand it to the share sheet, which can save it too.
-      await PdfExportService.sharePdf(bytes, _filename);
-      if (mounted) navigator.pop();
+    try {
+      final saved = await PdfExportService.saveToDownloads(bytes, _filename);
+      if (saved) {
+        navigator.pop();
+        messenger.showSnackBar(
+          SnackBar(content: Text('Saved to Downloads · $_filename')),
+        );
+      } else {
+        // Older Android: hand it to the share sheet, which can save it too.
+        await PdfExportService.sharePdf(bytes, _filename);
+        if (mounted) navigator.pop();
+      }
+    } catch (e) {
+      // The button used to stay on "Making your PDF…" for good.
+      _snack(ErrorMessages.from(e, action: 'save the PDF'));
+      _done();
     }
   }
 
@@ -82,8 +88,13 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
     setState(() => _isWorking = true);
     final bytes = await _build();
     if (bytes == null) return _done();
-    await PdfExportService.sharePdf(bytes, _filename);
-    if (mounted) Navigator.of(context).pop();
+    try {
+      await PdfExportService.sharePdf(bytes, _filename);
+      if (mounted) Navigator.of(context).pop();
+    } catch (e) {
+      _snack(ErrorMessages.from(e, action: 'share the PDF'));
+      _done();
+    }
   }
 
   void _done() {

@@ -6,8 +6,10 @@ import 'package:go_router/go_router.dart';
 import '../../../../core/routes/app_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
+import '../../../../core/utils/local_changes.dart';
 import '../../../../shared/widgets/page_title.dart';
 import '../widgets/item_detail_sheet.dart';
+import '../../../class_space/presentation/pull_class.dart';
 import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../subjects/data/subject_dao.dart';
@@ -16,9 +18,8 @@ import '../widgets/deadline_tile.dart';
 
 /// Quizzes and exams your lectures mentioned.
 ///
-/// Nothing is scheduled by hand: these are the dated items from your notes
-/// whose wording reads like a quiz rather than an assignment. The next one
-/// gets the spotlight; the rest follow as a timeline.
+/// The ones your notes mention, and the ones a CR posted. The next one gets
+/// the spotlight; the rest follow as a timeline.
 class QuizzesScreen extends StatefulWidget {
   const QuizzesScreen({super.key});
 
@@ -26,7 +27,7 @@ class QuizzesScreen extends StatefulWidget {
   State<QuizzesScreen> createState() => _QuizzesScreenState();
 }
 
-class _QuizzesScreenState extends State<QuizzesScreen> {
+class _QuizzesScreenState extends State<QuizzesScreen> with ReloadsOnChange {
   late final HomeDigestBuilder _builder = HomeDigestBuilder(
     dao: context.read<RecordingDao>(),
     feed: context.read<RecordingFeed>(),
@@ -44,6 +45,14 @@ class _QuizzesScreenState extends State<QuizzesScreen> {
     _load();
   }
 
+  @override
+  Future<void> reload() => _load();
+
+  Future<void> _refresh() async {
+    await pullFromClass(context);
+    if (mounted) await _load();
+  }
+
   Future<void> _load() async {
     final digest = await _builder.build();
     if (!mounted) return;
@@ -59,7 +68,7 @@ class _QuizzesScreenState extends State<QuizzesScreen> {
 
   /// What the quiz or deadline is, rather than the lecture that mentioned it.
   void _open(UpcomingItem item) {
-    ItemDetailSheet.showUpcoming(context, item: item).then((_) => _load());
+    ItemDetailSheet.showUpcoming(context, item: item);
   }
 
   void _prepare([UpcomingItem? item]) {
@@ -100,13 +109,13 @@ class _QuizzesScreenState extends State<QuizzesScreen> {
               )
             : RefreshIndicator(
                 color: AppColors.primary,
-                onRefresh: _load,
+                onRefresh: _refresh,
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(20, 12, 20, 40),
                   children: [
                     const PageTitle(
                       title: 'Quizzes',
-                      subtitle: 'Tests and exams your lectures mentioned',
+                      subtitle: 'From your lectures and your class',
                       showBack: true,
                     ),
                     const SizedBox(height: 18),
@@ -226,8 +235,8 @@ class _NextQuizHero extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       quiz == null
-                          ? 'When a lecture mentions a quiz or exam with a '
-                                'date, it shows up here.'
+                          ? 'When a lecture mentions a quiz or your CR posts '
+                                'one, it shows up here.'
                           : quiz.subjectName ?? quiz.recordingTitle,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,

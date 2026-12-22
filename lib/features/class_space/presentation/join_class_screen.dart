@@ -2,14 +2,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/constants/user_profile.dart';
+import '../../../core/di/service_locator.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/local_changes.dart';
 import '../../../core/ui/motion.dart';
 import '../../../shared/widgets/page_title.dart';
 import '../../../shared/widgets/primary_pill_button.dart';
+import '../data/class_admin_repo.dart';
 import '../data/class_models.dart';
+import '../data/class_offers.dart';
 import '../data/class_populator.dart';
 import '../data/class_server.dart';
 import '../data/enrolment_store.dart';
+import '../services/class_sync.dart';
 import 'class_field.dart';
 
 /// Joining a class, and seeing what you are in.
@@ -26,9 +31,15 @@ class JoinClassScreen extends StatefulWidget {
   State<JoinClassScreen> createState() => _JoinClassScreenState();
 }
 
-class _JoinClassScreenState extends State<JoinClassScreen> {
+class _JoinClassScreenState extends State<JoinClassScreen>
+    with ReloadsOnChange<JoinClassScreen> {
   List<EnrolledSubject> _mine = EnrolmentStore.cached;
   bool _loading = true;
+
+  /// New subjects of their class they could join, and the ones ticked.
+  List<ClassOffer> _offers = ClassOffers.showing;
+  final Set<String> _picking = {};
+  bool _joining = false;
 
   @override
   void initState() {
@@ -36,17 +47,49 @@ class _JoinClassScreenState extends State<JoinClassScreen> {
     _load();
   }
 
+  void _say(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// The CR let them in, or a new subject turned up, while this was open.
+  /// Somebody waiting is often looking at exactly this screen, and it used
+  /// to say "waiting" until they left it.
+  @override
+  Future<void> reload() async {
+    await EnrolmentStore.read();
+    final offers = await ClassOffers.read();
+    if (!mounted) return;
+    setState(() {
+      _mine = EnrolmentStore.cached;
+      _offers = offers;
+      _picking.retainAll({for (final o in _offers) o.subjectId});
+    });
+  }
+
   Future<void> _load() async {
     await EnrolmentStore.read();
+    final offers = await ClassOffers.read();
     if (mounted) {
       setState(() {
         _mine = EnrolmentStore.cached;
+        _offers = offers;
         _loading = false;
       });
     }
-    if (EnrolmentStore.hasAnyClass) {
-      await const ClassPopulator().run();
-      if (mounted) setState(() => _mine = EnrolmentStore.cached);
+    if (!EnrolmentStore.hasAnyClass) return;
+    final got = await sl<ClassSync>().run();
+    if (mounted) {
+      setState(() {
+        _mine = EnrolmentStore.cached;
+        _offers = ClassOffers.showing;
+        _picking.retainAll({for (final o in _offers) o.subjectId});
+      });
+    }
+    if (!got.reached && !ClassServer.lostPlace) {
+      _say('No answer from your class. This is what your phone already has.');
     }
   }
 
@@ -54,11 +97,62 @@ class _JoinClassScreenState extends State<JoinClassScreen> {
     Feel.select();
     final joined = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => const _EnterCodeScreen(),
+        builder: (_) => const EnterCodeScreen(),
         settings: const RouteSettings(name: '/class/code'),
       ),
     );
     if (joined == true) await _load();
+  }
+
+  /// Join the ticked subjects: no code, and no waiting for anybody already
+  /// in the class.
+  Future<void> _joinPicked() async {
+    if (_joining || _picking.isEmpty) return;
+    setState(() => _joining = true);
+    try {
+      final ids = _picking.toList();
+      final result = await ClassServer.enrolMore(ids);
+      // So the subjects, their timetable and their lectures are here by the
+      // time the message is read.
+      await sl<ClassSync>().run();
+      Feel.done();
+      if (!mounted) return;
+      final waiting = result.asked - result.letIn;
+      _say(
+        result.asked == 0
+            ? 'Those subjects are not on offer any more. Pull down to check.'
+            : waiting == 0
+            ? 'You are in ${result.letIn} '
+                  '${result.letIn == 1 ? 'subject' : 'subjects'}. Their '
+                  'timetable is on your phone.'
+            : result.letIn == 0
+            ? 'Asked to join. Your CR has to let you in, because you left '
+                  'or were taken out of ${waiting == 1 ? 'it' : 'them'} before.'
+            : 'You are in ${result.letIn}. $waiting '
+                  '${waiting == 1 ? 'waits' : 'wait'} for your CR.',
+      );
+      setState(() {
+        _picking.clear();
+        _mine = EnrolmentStore.cached;
+        _offers = ClassOffers.showing;
+      });
+    } on ClassError catch (e) {
+      _say(e.message);
+    } finally {
+      if (mounted) setState(() => _joining = false);
+    }
+  }
+
+  /// None of the ones left are theirs.
+  Future<void> _notMine() async {
+    final ids = [for (final o in _offers) o.subjectId];
+    await ClassOffers.notMine(ids);
+    if (!mounted) return;
+    setState(() {
+      _offers = ClassOffers.showing;
+      _picking.clear();
+    });
+    _say('Hidden. You can still join one with the class code.');
   }
 
   /// The classes represented in a list, in a stable order.
@@ -69,47 +163,30 @@ class _JoinClassScreenState extends State<JoinClassScreen> {
   }
 
   Future<void> _drop(EnrolledSubject subject) async {
-    final sure = await showDialog<bool>(
+    final choice = await showDialog<({bool notes})>(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        title: Text('Leave ${subject.name}?'),
-        content: Text(
-          subject.isWaiting
-              ? 'You will stop waiting for approval. You can ask again.'
-              : 'Its classes come off your timetable and you stop getting '
-                    'what the class shares. Lectures you recorded yourself '
-                    'are not touched.',
-          style: TextStyle(color: AppColors.textSecondary, height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: FilledButton.styleFrom(backgroundColor: AppColors.error),
-            child: const Text('Leave'),
-          ),
-        ],
-      ),
+      builder: (_) => _LeaveDialog(subject: subject),
     );
-    if (sure != true) return;
-    await ClassServer.drop(subject.subjectId);
-    // Their timetable, the shared lectures and the announcements go. Anything
-    // they recorded themselves in that folder stays — they made it, and
-    // taking it away over a membership change would be the app deciding that
-    // their own work belonged to the class.
-    await ClassPopulator.removeSubject(subject.subjectId);
-    await ClassPopulator.forgetWhereWeGotTo();
-    await _load();
+    if (choice == null) return;
+    try {
+      await ClassServer.drop(subject.subjectId);
+    } on ClassError catch (e) {
+      _say(e.message);
+      return;
+    }
+    await ClassPopulator.removeSubject(subject.subjectId, notes: choice.notes);
+    await sl<ClassSync>().left();
+    if (mounted) setState(() => _mine = EnrolmentStore.cached);
   }
 
   @override
   Widget build(BuildContext context) {
     final waiting = _mine.where((s) => s.isWaiting).toList();
-    final inList = _mine.where((s) => s.isApproved).toList();
+    final inList = _mine.where((s) => s.isApproved && !s.isEnded).toList();
+    // Last semester's, and before: still theirs, with every lecture, but not
+    // what they take now.
+    final ended = _mine.where((s) => s.isApproved && s.isEnded).toList();
+    final endedAs = <String>{for (final s in ended) s.endedAs!}.toList();
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -131,6 +208,30 @@ class _JoinClassScreenState extends State<JoinClassScreen> {
                       showBack: true,
                     ),
                     const SizedBox(height: 18),
+
+                    if (ClassServer.lostPlace) ...[
+                      _LostPlace(onJoin: _add),
+                      const SizedBox(height: 18),
+                    ],
+
+                    if (_offers.isNotEmpty) ...[
+                      _Offers(
+                        offers: _offers,
+                        picked: _picking,
+                        busy: _joining,
+                        onToggle: (id) => setState(() {
+                          if (!_picking.remove(id)) _picking.add(id);
+                        }),
+                        onAll: () => setState(
+                          () => _picking.addAll([
+                            for (final o in _offers) o.subjectId,
+                          ]),
+                        ),
+                        onJoin: _joinPicked,
+                        onNotMine: _notMine,
+                      ),
+                      const SizedBox(height: 22),
+                    ],
 
                     if (_mine.isEmpty)
                       _Explain(onJoin: _add)
@@ -171,6 +272,13 @@ class _JoinClassScreenState extends State<JoinClassScreen> {
                         const SizedBox(height: 18),
                       ],
 
+                      for (final label in endedAs) ...[
+                        _Heading('Past · $label'),
+                        for (final s in ended.where((s) => s.endedAs == label))
+                          _SubjectRow(subject: s, onDrop: () => _drop(s)),
+                        const SizedBox(height: 18),
+                      ],
+
                       const SizedBox(height: 4),
                       OutlinedButton.icon(
                         onPressed: _add,
@@ -204,6 +312,233 @@ class _JoinClassScreenState extends State<JoinClassScreen> {
       ),
     );
   }
+}
+
+/// New subjects of their class, to tick and join in one go.
+///
+/// Nothing is ticked to begin with. Which courses somebody takes is the one
+/// thing the app cannot guess, and electives differ inside one section.
+class _Offers extends StatelessWidget {
+  const _Offers({
+    required this.offers,
+    required this.picked,
+    required this.busy,
+    required this.onToggle,
+    required this.onAll,
+    required this.onJoin,
+    required this.onNotMine,
+  });
+
+  final List<ClassOffer> offers;
+  final Set<String> picked;
+  final bool busy;
+  final ValueChanged<String> onToggle;
+  final VoidCallback onAll;
+  final VoidCallback onJoin;
+  final VoidCallback onNotMine;
+
+  @override
+  Widget build(BuildContext context) {
+    final classes = {for (final o in offers) o.className};
+    final n = picked.length;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
+      decoration: BoxDecoration(
+        color: AppColors.tintSky,
+        borderRadius: BorderRadius.circular(18),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            classes.length == 1
+                ? 'New in ${classes.first}'
+                : 'New in your classes',
+            style: const TextStyle(
+              fontSize: 15.5,
+              fontWeight: FontWeight.w900,
+              color: AppColors.inkSky,
+            ),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Tick the ones you take. You are already in the class, so you '
+            'get in straight away.',
+            style: TextStyle(fontSize: 12.5, height: 1.45),
+          ),
+          const SizedBox(height: 8),
+          for (final o in offers)
+            CheckboxListTile(
+              value: picked.contains(o.subjectId),
+              onChanged: busy ? null : (_) => onToggle(o.subjectId),
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              dense: true,
+              activeColor: AppColors.inkSky,
+              title: Text(
+                o.name,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              subtitle: o.teacher == null && !o.isLab
+                  ? null
+                  : Text(
+                      [o.teacher, if (o.isLab) 'lab'].nonNulls.join(' · '),
+                      style: const TextStyle(fontSize: 12),
+                    ),
+            ),
+          const SizedBox(height: 6),
+          PrimaryPillButton(
+            label: busy
+                ? 'Joining…'
+                : n == 0
+                ? 'Tick the ones you take'
+                : 'Join $n ${n == 1 ? 'subject' : 'subjects'}',
+            icon: Icons.check_rounded,
+            height: 50,
+            onPressed: busy || n == 0 ? null : onJoin,
+          ),
+          Row(
+            children: [
+              if (picked.length < offers.length)
+                TextButton(
+                  onPressed: busy ? null : onAll,
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppColors.inkSky,
+                  ),
+                  child: const Text('Tick all'),
+                ),
+              const Spacer(),
+              TextButton(
+                onPressed: busy ? null : onNotMine,
+                style: TextButton.styleFrom(
+                  foregroundColor: AppColors.textSecondary,
+                ),
+                child: const Text('None of these are mine'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Are you sure, and what about the notes.
+///
+/// The notes stay unless they say otherwise. People leave a subject because
+/// the course has finished, which is a week before they need its notes most.
+class _LeaveDialog extends StatefulWidget {
+  const _LeaveDialog({required this.subject});
+
+  final EnrolledSubject subject;
+
+  @override
+  State<_LeaveDialog> createState() => _LeaveDialogState();
+}
+
+class _LeaveDialogState extends State<_LeaveDialog> {
+  bool _notes = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final waiting = widget.subject.isWaiting;
+
+    return AlertDialog(
+      backgroundColor: AppColors.surface,
+      title: Text('Leave ${widget.subject.name}?'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            waiting
+                ? 'You will stop waiting for approval. You can ask again.'
+                : 'Its classes come off your timetable and nothing new from '
+                      'the class arrives. The notes you already have stay.',
+            style: const TextStyle(color: AppColors.textSecondary, height: 1.5),
+          ),
+          if (!waiting) ...[
+            const SizedBox(height: 10),
+            CheckboxListTile(
+              value: _notes,
+              onChanged: (on) => setState(() => _notes = on ?? false),
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              dense: true,
+              activeColor: AppColors.error,
+              title: const Text(
+                'Also delete the notes my class shared',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+              ),
+              subtitle: const Text(
+                'Lectures you recorded yourself are never deleted.',
+                style: TextStyle(fontSize: 12, height: 1.4),
+              ),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, (notes: _notes)),
+          style: FilledButton.styleFrom(backgroundColor: AppColors.error),
+          child: const Text('Leave'),
+        ),
+      ],
+    );
+  }
+}
+
+/// The server no longer knows this phone.
+class _LostPlace extends StatelessWidget {
+  const _LostPlace({required this.onJoin});
+
+  final VoidCallback onJoin;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(16),
+    decoration: BoxDecoration(
+      color: AppColors.warningBg,
+      borderRadius: BorderRadius.circular(17),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Your class does not recognise this phone',
+          style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 5),
+        const Text(
+          'Nothing you have is lost. Type the class code again and ask your '
+          'CR to let you in, and new lectures will start arriving again.',
+          style: TextStyle(
+            fontSize: 12.5,
+            height: 1.5,
+            color: AppColors.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 6),
+        TextButton(
+          onPressed: onJoin,
+          style: TextButton.styleFrom(
+            padding: EdgeInsets.zero,
+            foregroundColor: AppColors.primary,
+            textStyle: const TextStyle(fontWeight: FontWeight.w800),
+          ),
+          child: const Text('Type the class code'),
+        ),
+      ],
+    ),
+  );
 }
 
 class _Heading extends StatelessWidget {
@@ -241,24 +576,12 @@ class _SubjectRow extends StatelessWidget {
   /// grouped — somebody waiting on two different CRs needs to know which.
   final bool showClass;
 
-  static const _days = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-
-  static String _time(int minutes) {
-    final h = minutes ~/ 60;
-    final m = minutes % 60;
-    final suffix = h < 12 ? 'am' : 'pm';
-    final hour = h % 12 == 0 ? 12 : h % 12;
-    return m == 0
-        ? '$hour$suffix'
-        : '$hour:${m.toString().padLeft(2, '0')}$suffix';
-  }
-
   String get _when {
     if (subject.slots.isEmpty) return 'No timetable yet';
     return subject.slots
         .map(
           (s) =>
-              '${_days[s.weekday]} ${_time(s.startMinute)}'
+              '${weekdayNames[s.weekday]} ${clockTime(s.startMinute)}'
               '${s.room == null ? '' : ' · ${s.room}'}',
         )
         .join('   ');
@@ -312,7 +635,11 @@ class _SubjectRow extends StatelessWidget {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  subject.isWaiting || subject.slots.isEmpty
+                  // Under its "Past · BCS-6A" heading the class's new name
+                  // ("BCS-7A") read as if the subject belonged to it.
+                  subject.isEnded
+                      ? 'Finished · lectures kept on your phone'
+                      : subject.isWaiting || subject.slots.isEmpty
                       ? subject.className
                       : showClass
                       ? '${subject.className} · $_when'
@@ -442,7 +769,8 @@ class _Explain extends StatelessWidget {
       ),
       const SizedBox(height: 14),
       Text(
-        'Nothing about your own recordings is shared, ever.',
+        'Your recordings never leave this phone. Notes are shared only when '
+        'you choose to.',
         textAlign: TextAlign.center,
         style: TextStyle(fontSize: 12, color: AppColors.textMuted),
       ),
@@ -460,16 +788,19 @@ class _Explain extends StatelessWidget {
 /// given and type in; the subjects are a decision only they can make, and
 /// putting both on one screen means a wall of checkboxes appearing under a
 /// text field as a surprise.
-class _EnterCodeScreen extends StatefulWidget {
-  const _EnterCodeScreen();
+class EnterCodeScreen extends StatefulWidget {
+  const EnterCodeScreen({super.key, this.code});
+
+  /// Already known, for a CR joining the class they run.
+  final String? code;
 
   @override
-  State<_EnterCodeScreen> createState() => _EnterCodeScreenState();
+  State<EnterCodeScreen> createState() => _EnterCodeScreenState();
 }
 
-class _EnterCodeScreenState extends State<_EnterCodeScreen> {
-  final _code = TextEditingController();
-  late final _name = TextEditingController();
+class _EnterCodeScreenState extends State<EnterCodeScreen> {
+  late final _code = TextEditingController(text: widget.code ?? '');
+  final _name = TextEditingController();
 
   ClassPreview? _found;
   final _picked = <String>{};
@@ -480,8 +811,9 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
   void initState() {
     super.initState();
     UserProfile.name().then((n) {
-      if (mounted && _name.text.isEmpty) _name.text = n;
+      if (mounted && _name.text.isEmpty) setState(() => _name.text = n);
     });
+    if (widget.code != null) _look();
   }
 
   @override
@@ -493,7 +825,7 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
 
   Future<void> _look() async {
     if (_busy || _code.text.trim().length < 4) return;
-    FocusScope.of(context).unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
       _busy = true;
       _error = null;
@@ -532,20 +864,33 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
         subjectIds: _picked.toList(),
         name: _name.text,
       );
-      await ClassServer.refresh();
-      // A CR with the code auto-approves nobody, so usually this finds
-      // nothing yet — but when a CR joins their own class, or somebody is
-      // approved while the screen is open, their app is already full by the
-      // time they get back to Home.
-      await const ClassPopulator().run();
+      // Their name for the class is the one Home greets them by, unless they
+      // already gave the app one. It asked again on Home before.
+      if ((await UserProfile.name()).isEmpty) {
+        await UserProfile.setName(_name.text);
+      }
+      await _letMyselfIn(await ClassServer.refresh());
+      // Usually nothing has arrived yet, because the CR has not looked. When
+      // they have, the app is already full by the time Home is back.
+      await sl<ClassSync>().run();
       Feel.done();
       if (!mounted) return;
+      final subjects =
+          '${result.asked} ${result.asked == 1 ? 'subject' : 'subjects'} in '
+          '${result.className}';
+      final waiting = EnrolmentStore.waiting
+          .where((s) => _picked.contains(s.subjectId))
+          .length;
+      final letIn = result.asked - waiting;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Asked to join ${result.asked} '
-            '${result.asked == 1 ? 'subject' : 'subjects'} in '
-            '${result.className}',
+            waiting == 0
+                ? 'You are in $subjects'
+                : letIn <= 0
+                ? 'Asked to join $subjects. Your CR has to let you in.'
+                : 'You are in $letIn of them. $waiting '
+                      '${waiting == 1 ? 'waits' : 'wait'} for your CR.',
           ),
         ),
       );
@@ -559,11 +904,36 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
     }
   }
 
+  /// A CR does not wait at their own door.
+  Future<void> _letMyselfIn(List<EnrolledSubject> mine) async {
+    final own = [
+      for (final s in mine)
+        if (s.isWaiting && s.isCr) s.subjectId,
+    ];
+    if (own.isEmpty) return;
+    try {
+      await const ClassAdminRepo().letMyselfIn(own);
+    } on ClassError {
+      // Then they are in the list of people waiting, with everybody else.
+    }
+  }
+
   @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: AppColors.background,
-    body: SafeArea(
-      child: _found == null ? _codeStep() : _subjectsStep(_found!),
+  Widget build(BuildContext context) => PopScope(
+    // Back from the subjects is back to the code, to try another one.
+    canPop: _found == null || widget.code != null,
+    onPopInvokedWithResult: (left, _) {
+      if (!left) setState(() => _found = null);
+    },
+    child: Scaffold(
+      backgroundColor: AppColors.background,
+      body: SafeArea(
+        child: _found != null
+            ? _subjectsStep(_found!)
+            : _busy && widget.code != null
+            ? const Center(child: CircularProgressIndicator())
+            : _codeStep(),
+      ),
     ),
   );
 
@@ -581,9 +951,11 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
         autofocus: true,
         textCapitalization: TextCapitalization.characters,
         textAlign: TextAlign.center,
-        maxLength: 8,
         inputFormatters: [
+          // Before the length is cut, so that a code pasted with a space in
+          // the middle of it does not lose its last letter.
           FilteringTextInputFormatter.allow(RegExp('[A-Za-z0-9]')),
+          LengthLimitingTextInputFormatter(8),
         ],
         onChanged: (_) => setState(() {}),
         onSubmitted: (_) => _look(),
@@ -593,8 +965,7 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
           letterSpacing: 7,
         ),
         decoration: InputDecoration(
-          counterText: '',
-          hintText: 'ABC123',
+          hintText: 'ABC234',
           hintStyle: TextStyle(
             fontSize: 30,
             fontWeight: FontWeight.w900,
@@ -654,6 +1025,9 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
               ? 'You have already asked for everything here'
               : 'Tick the subjects you take',
           showBack: true,
+          onBack: widget.code != null
+              ? null
+              : () => setState(() => _found = null),
         ),
         const SizedBox(height: 18),
 
@@ -667,7 +1041,33 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
         const SizedBox(height: 24),
 
         if (offered.isNotEmpty) ...[
-          const _Heading('Subjects'),
+          Row(
+            children: [
+              const Expanded(child: _Heading('Subjects')),
+              // Most of a section takes everything it is offered, and ticking
+              // eleven boxes is how the eleventh gets missed.
+              TextButton(
+                onPressed: () {
+                  Feel.tap();
+                  setState(() {
+                    final all = {for (final s in offered) s.id};
+                    _picked.containsAll(all)
+                        ? _picked.clear()
+                        : _picked.addAll(all);
+                  });
+                },
+                style: TextButton.styleFrom(
+                  foregroundColor: AppColors.primary,
+                  textStyle: const TextStyle(fontWeight: FontWeight.w800),
+                ),
+                child: Text(
+                  _picked.length == offered.length
+                      ? 'Untick all'
+                      : 'I take all of them',
+                ),
+              ),
+            ],
+          ),
           for (final s in offered)
             _Pick(
               offer: s,
@@ -683,8 +1083,12 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
             ),
           const SizedBox(height: 8),
           Text(
-            'Only the ones you actually attend. Each needs your CR to approve '
-            'it, and each puts its classes on your timetable.',
+            found.member
+                ? 'Only the ones you actually attend. You are already in this '
+                      'class, so you get in straight away, and each puts its '
+                      'classes on your timetable.'
+                : 'Only the ones you actually attend. Each needs your CR to '
+                      'approve it, and each puts its classes on your timetable.',
             style: TextStyle(
               fontSize: 12,
               height: 1.5,
@@ -711,11 +1115,13 @@ class _EnterCodeScreenState extends State<_EnterCodeScreen> {
                         : AppColors.textMuted,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    s.name,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: AppColors.textSecondary,
+                  Expanded(
+                    child: Text(
+                      s.name,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: AppColors.textSecondary,
+                      ),
                     ),
                   ),
                 ],

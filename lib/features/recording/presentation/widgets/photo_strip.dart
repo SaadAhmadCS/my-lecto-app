@@ -86,7 +86,11 @@ class _PhotoThumbnail extends StatelessWidget {
             width: 80,
             height: 80,
             fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => Container(
+            // A camera photo is twelve megapixels. Ten of them decoded in
+            // full, to be drawn the size of a stamp, is what makes a cheap
+            // phone close the app in the middle of a lecture.
+            cacheWidth: 240,
+            errorBuilder: (_, _, _) => Container(
               width: 80,
               height: 80,
               color: AppColors.darkSurface,

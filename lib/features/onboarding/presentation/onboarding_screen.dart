@@ -10,6 +10,7 @@ import '../../../core/telemetry/telemetry.dart';
 import '../../../core/telemetry/telemetry_events.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/ui/motion.dart';
+import '../../class_space/data/class_server.dart';
 import '../data/onboarding_state.dart';
 
 /// The first minute with Lecto.
@@ -32,15 +33,50 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   final _controller = PageController();
   int _page = 0;
 
-  bool _micGranted = false;
-  bool _notificationsAsked = false;
+  /// Null until asked; then whether it was allowed.
+  bool? _mic;
+  bool? _notifications;
 
-  static const _pages = 5;
+  /// A build with no server to talk to has no class to join.
+  static final _hasClasses = ClassServer.isConfigured;
+
+  static final _pages = _hasClasses ? 6 : 5;
+
+  /// Back from the phone's settings, where a refused permission has to be
+  /// allowed: look again, so the step says what is true now.
+  late final AppLifecycleListener _back;
+
+  @override
+  void initState() {
+    super.initState();
+    _back = AppLifecycleListener(onResume: _recheck);
+  }
 
   @override
   void dispose() {
+    _back.dispose();
     _controller.dispose();
     super.dispose();
+  }
+
+  Future<void> _recheck() async {
+    final permissions = sl<PermissionService>();
+    final mic = _mic == false ? await permissions.hasMicrophone() : _mic;
+    final notifications = _notifications == false
+        ? await permissions.hasNotifications()
+        : _notifications;
+    if (!mounted) return;
+    setState(() {
+      _mic = mic;
+      _notifications = notifications;
+    });
+  }
+
+  /// Once Android stops asking, the only way to allow it is in Settings. The
+  /// button used to do nothing at all.
+  Future<void> _openSettings() async {
+    Feel.select();
+    await sl<PermissionService>().openSettings();
   }
 
   void _go(int page) {
@@ -75,7 +111,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       'granted': granted,
     });
     if (!mounted) return;
-    setState(() => _micGranted = granted);
+    setState(() => _mic = granted);
   }
 
   Future<void> _askNotifications() async {
@@ -87,7 +123,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       'granted': granted,
     });
     if (!mounted) return;
-    setState(() => _notificationsAsked = true);
+    setState(() => _notifications = granted);
   }
 
   @override
@@ -112,22 +148,33 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 children: [
                   _Welcome(onNext: () => _go(1)),
                   _Microphone(
-                    granted: _micGranted,
-                    onAsk: _askMicrophone,
+                    granted: _mic,
+                    onAsk: _mic == false ? _openSettings : _askMicrophone,
                     onNext: () => _go(2),
                   ),
                   _Notifications(
-                    asked: _notificationsAsked,
-                    onAsk: _askNotifications,
+                    granted: _notifications,
+                    onAsk: _notifications == false
+                        ? _openSettings
+                        : _askNotifications,
                     onNext: () => _go(3),
                   ),
+                  if (_hasClasses)
+                    _YourClass(
+                      onJoin: () async {
+                        Feel.select();
+                        await context.push(AppRoutes.classJoin);
+                        if (mounted) _go(4);
+                      },
+                      onNext: () => _go(4),
+                    ),
                   _YourWeek(
                     onImport: () async {
                       Feel.select();
                       await context.push(AppRoutes.timetableImport);
-                      if (mounted) _go(4);
+                      if (mounted) _go(_pages - 1);
                     },
-                    onNext: () => _go(4),
+                    onNext: () => _go(_pages - 1),
                   ),
                   _Consent(onDone: _finish),
                 ],
@@ -323,7 +370,8 @@ class _Microphone extends StatelessWidget {
     required this.onNext,
   });
 
-  final bool granted;
+  /// Null until asked.
+  final bool? granted;
   final VoidCallback onAsk;
   final VoidCallback onNext;
 
@@ -338,37 +386,34 @@ class _Microphone extends StatelessWidget {
         'never without the recording being visible in your notification '
         'shade the whole time.',
     children: [
-      if (granted)
-        Row(
-          children: [
-            Icon(
-              Icons.check_circle_rounded,
-              color: AppColors.inkMint,
-              size: 20,
-            ),
-            const SizedBox(width: 8),
-            const Text(
-              'Ready to record',
-              style: TextStyle(fontWeight: FontWeight.w800),
-            ),
-          ],
-        )
-      else
+      if (granted == true)
+        const _Outcome(ok: true, text: 'Ready to record')
+      else if (granted == false) ...[
+        const _Outcome(
+          ok: false,
+          text:
+              'Lecto cannot record without it. Allow it in Settings, under '
+              'Permissions, then Microphone.',
+        ),
+        const SizedBox(height: 14),
+        _Primary(label: 'Open settings', onTap: onAsk),
+      ] else
         _Primary(label: 'Allow the microphone', onTap: onAsk),
       const SizedBox(height: 10),
-      _Quiet(label: granted ? 'Next' : 'Not now', onTap: onNext),
+      _Quiet(label: granted == true ? 'Next' : 'Not now', onTap: onNext),
     ],
   );
 }
 
 class _Notifications extends StatelessWidget {
   const _Notifications({
-    required this.asked,
+    required this.granted,
     required this.onAsk,
     required this.onNext,
   });
 
-  final bool asked;
+  /// Null until asked.
+  final bool? granted;
   final VoidCallback onAsk;
   final VoidCallback onNext;
 
@@ -383,22 +428,82 @@ class _Notifications extends StatelessWidget {
         'It also nudges you in the evening to go over the day before it piles '
         'up, which is the part that actually saves you in exam week.',
     children: [
-      if (asked)
-        Row(
-          children: [
-            Icon(
-              Icons.check_circle_rounded,
-              color: AppColors.inkMint,
-              size: 20,
-            ),
-            const SizedBox(width: 8),
-            const Text('Done', style: TextStyle(fontWeight: FontWeight.w800)),
-          ],
-        )
-      else
+      // It said "Done" whether reminders were allowed or refused, so somebody
+      // who refused found out the morning a class went unrecorded.
+      if (granted == true)
+        const _Outcome(ok: true, text: 'Reminders are on')
+      else if (granted == false) ...[
+        const _Outcome(
+          ok: false,
+          text:
+              'Reminders are off, so Lecto cannot remind you before class. '
+              'Turn notifications on in Settings to get them.',
+        ),
+        const SizedBox(height: 14),
+        _Primary(label: 'Open settings', onTap: onAsk),
+      ] else
         _Primary(label: 'Turn reminders on', onTap: onAsk),
       const SizedBox(height: 10),
-      _Quiet(label: asked ? 'Next' : 'Not now', onTap: onNext),
+      _Quiet(label: granted == null ? 'Not now' : 'Next', onTap: onNext),
+    ],
+  );
+}
+
+/// What came of asking: a tick, or what is missing and why it matters.
+class _Outcome extends StatelessWidget {
+  const _Outcome({required this.ok, required this.text});
+
+  final bool ok;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Icon(
+        ok ? Icons.check_circle_rounded : Icons.error_outline_rounded,
+        color: ok ? AppColors.inkMint : AppColors.warning,
+        size: 20,
+      ),
+      const SizedBox(width: 8),
+      Expanded(
+        child: Text(
+          text,
+          style: TextStyle(
+            fontWeight: ok ? FontWeight.w800 : FontWeight.w600,
+            height: 1.4,
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
+/// Joining the class, offered where a new student will see it.
+///
+/// It lived only in Settings, so each of a class of fifty had to be told
+/// where to find it. Joining fills in the subjects and the timetable, which
+/// is why it comes before the timetable step.
+class _YourClass extends StatelessWidget {
+  const _YourClass({required this.onJoin, required this.onNext});
+
+  final VoidCallback onJoin;
+  final VoidCallback onNext;
+
+  @override
+  Widget build(BuildContext context) => _Step(
+    icon: Icons.groups_rounded,
+    tint: AppColors.primary,
+    title: 'Your class',
+    body:
+        'If your class representative gave you a class code, join now. Your '
+        'subjects and timetable fill themselves in, and you see what the CR '
+        'posts: quizzes, deadlines, room changes.\n\n'
+        'No code yet? You can join later from Settings.',
+    children: [
+      _Primary(label: 'I have a class code', onTap: onJoin),
+      const SizedBox(height: 10),
+      _Quiet(label: 'Not now', onTap: onNext),
     ],
   );
 }
@@ -479,9 +584,9 @@ class _ConsentState extends State<_Consent> {
           'anonymous counts — how long a recording took, which step failed, '
           'which screen showed an error — so the broken parts can be found '
           'and fixed?\n\n'
-          'Your recordings, notes, tasks and WhatsApp messages are never '
-          'sent. Not with this on, not ever. You can change your mind in '
-          'Settings, and see every line that has been sent.',
+          'Your recordings, notes and tasks are never part of it. Not with '
+          'this on, not ever. You can change your mind in Settings, and see '
+          'every line that has been sent.',
       children: [
         Container(
           padding: const EdgeInsets.fromLTRB(14, 4, 8, 4),

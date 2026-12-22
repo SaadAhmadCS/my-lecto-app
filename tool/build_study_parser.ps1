@@ -94,5 +94,25 @@ process.stdout.write(globalThis.lectoParseNotes(
   Copy-Item $js (Join-Path $site 'lecto-parser.js') -Force
   $kb = [math]::Round((Get-Item (Join-Path $site 'lecto-parser.js')).Length / 1KB, 1)
   Write-Host "Wrote lecto-site/lecto-parser.js ($kb KB)" -ForegroundColor Green
+
+  # The parser is cached for a week, by the browser and by the service worker.
+  # A new file under the old address is a week of laptops reading notes the
+  # old way beside a page that expects the new. So its address carries a
+  # fingerprint of its bytes, and so does the service worker's cache name:
+  # nothing to remember to bump.
+  $hash = (Get-FileHash (Join-Path $site 'lecto-parser.js') -Algorithm SHA256).Hash.Substring(0, 10).ToLower()
+  $stamp = @(
+    @{ File = 'study.html'; Find = '/lecto-parser\.js(\?v=[0-9a-z]+)?"'; With = "/lecto-parser.js?v=$hash`"" },
+    @{ File = 'sw.js'; Find = "'/lecto-parser\.js(\?v=[0-9a-z]+)?'"; With = "'/lecto-parser.js?v=$hash'" },
+    @{ File = 'sw.js'; Find = "const VERSION = 'lecto-study-[0-9a-z]+'"; With = "const VERSION = 'lecto-study-$hash'" }
+  )
+  foreach ($s in $stamp) {
+    $path = Join-Path $site $s.File
+    $text = [System.IO.File]::ReadAllText($path)
+    if ($text -notmatch $s.Find) { throw "could not find what to stamp in $($s.File)" }
+    $text = [regex]::Replace($text, $s.Find, $s.With)
+    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding $false))
+  }
+  Write-Host "Stamped study.html and sw.js with $hash" -ForegroundColor Green
 }
 finally { Pop-Location }

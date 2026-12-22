@@ -53,7 +53,8 @@ class _TimetableImportScreenState extends State<TimetableImportScreen> {
 
   Future<void> _loadExisting() async {
     final subjects = await _subjects.listSubjects();
-    final slots = await _timetable.list();
+    // Only their own: the ones the class provides are never replaced.
+    final slots = (await _timetable.list()).where((s) => !s.fromClass);
     if (!mounted) return;
     setState(() {
       _knownSubjects = [for (final s in subjects) s['name'] as String? ?? ''];
@@ -62,8 +63,12 @@ class _TimetableImportScreenState extends State<TimetableImportScreen> {
   }
 
   Future<void> _pickImage() async {
-    final image = await ImagePicker().pickImage(source: ImageSource.gallery);
-    if (image != null && mounted) setState(() => _image = image);
+    try {
+      final image = await ImagePicker().pickImage(source: ImageSource.gallery);
+      if (image != null && mounted) setState(() => _image = image);
+    } catch (e) {
+      _snack(ErrorMessages.from(e, action: 'open your photos'));
+    }
   }
 
   Future<void> _share() async {
@@ -128,6 +133,7 @@ class _TimetableImportScreenState extends State<TimetableImportScreen> {
       await _reminders.reschedule();
       navigator.pop(parse.classes.length);
     } catch (e) {
+      if (!mounted) return;
       setState(() => _isBusy = false);
       _snack(ErrorMessages.from(e, action: 'import the timetable'));
     }

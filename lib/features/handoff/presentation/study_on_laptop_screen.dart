@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../core/errors/error_messages.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/ui/motion.dart';
 import '../../../shared/widgets/page_title.dart';
@@ -32,6 +33,7 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
   Timer? _tick;
 
   ({int lectures, int subjects, int slots, int bytes})? _about;
+  bool _uncounted = false;
 
   @override
   void initState() {
@@ -46,9 +48,16 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
   }
 
   Future<void> _measure() async {
-    final bundle = await HandoffBundle.build();
-    if (!mounted) return;
-    setState(() => _about = HandoffBundle.describe(bundle));
+    try {
+      final bundle = await HandoffBundle.build();
+      if (!mounted) return;
+      setState(() => _about = HandoffBundle.describe(bundle));
+    } catch (e) {
+      // Only the count above the button. Sending builds it again, and says
+      // what went wrong if it is still wrong then.
+      debugPrint('Handoff: could not count the notes ($e)');
+      if (mounted) setState(() => _uncounted = true);
+    }
   }
 
   Future<void> _send() async {
@@ -75,7 +84,7 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
       if (!mounted) return;
       setState(() {
         _sending = false;
-        _failed = '$e';
+        _failed = ErrorMessages.from(e, action: 'send your notes');
       });
     }
   }
@@ -105,9 +114,7 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
     appBar: AppBar(title: const Text('Study on a laptop')),
     body: ListView(
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
-      children: [
-        if (_handoff == null) ..._before() else ..._after(),
-      ],
+      children: [if (_handoff == null) ..._before() else ..._after()],
     ),
   );
 
@@ -117,7 +124,9 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
     PageTitle(
       title: 'Your notes, on a laptop',
       subtitle: _about == null
-          ? 'Counting what you have…'
+          ? (_uncounted
+                ? 'Your notes, subjects and timetable'
+                : 'Counting what you have…')
           : '${_about!.lectures} '
                 '${_about!.lectures == 1 ? 'lecture' : 'lectures'} with notes, '
                 '${_about!.subjects} '
@@ -128,17 +137,20 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
 
     _Step(
       n: 1,
-      text: 'Tap the button. Your phone locks your notes with an eight '
+      text:
+          'Tap the button. Your phone locks your notes with an eight '
           'character code and sends the locked copy.',
     ),
     _Step(
       n: 2,
-      text: 'On the laptop, open my-lecto.pages.dev/study and type the '
+      text:
+          'On the laptop, open my-lecto.pages.dev/study and type the '
           'code your phone shows you.',
     ),
     _Step(
       n: 3,
-      text: 'Your notes open there. After half an hour the code dies and the '
+      text:
+          'Your notes open there. After half an hour the code dies and the '
           'copy deletes itself.',
     ),
 
@@ -242,9 +254,9 @@ class _StudyOnLaptopScreenState extends State<StudyOnLaptopScreen> {
             : () {
                 Clipboard.setData(ClipboardData(text: handoff.code));
                 Feel.select();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Code copied')),
-                );
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(const SnackBar(content: Text('Code copied')));
               },
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: 30),

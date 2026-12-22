@@ -60,6 +60,9 @@ class _LecturePartsSheetState extends State<LecturePartsSheet> {
     LecturePart part,
     Future<bool> Function(LecturePart) f,
   ) async {
+    // One at a time: the audio of two parts being joined at once is how the
+    // wrong one ends up in the chat.
+    if (_busy != null) return;
     setState(() => _busy = part.index);
     try {
       await f(part);
@@ -115,8 +118,7 @@ class _LecturePartsSheetState extends State<LecturePartsSheet> {
             'An AI app listens properly to about 45 minutes at a time. Given '
             'the whole lecture it skims and makes things up. Send each part '
             'in a NEW chat, wait for the upload to finish, then paste its '
-            'reply here. The first part you paste starts this lecture\'s '
-            'notes over; the rest are added to it.',
+            'reply here. Each reply is added to this lecture\'s notes.',
             style: TextStyle(
               fontSize: 13,
               height: 1.45,

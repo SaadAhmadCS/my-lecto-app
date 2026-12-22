@@ -79,10 +79,13 @@ begin
                    left join public.profiles p on p.user_id = cc.user_id
                    where cc.class_id = c.id
                  ), '[]'::jsonb),
+                 -- This semester's. An ended subject has no timetable on
+                 -- purpose, and is not a gap to chase.
                  'subjects',    (select count(*) from public.class_subjects s
-                                 where s.class_id = c.id),
+                                 where s.class_id = c.id and s.ended_at is null),
                  'no_timetable',(select count(*) from public.class_subjects s
                                  where s.class_id = c.id
+                                   and s.ended_at is null
                                    and not exists (
                                      select 1 from public.subject_slots sl
                                      where sl.subject_id = s.id)),
@@ -203,6 +206,8 @@ begin
                    'name',      s.name,
                    'teacher',   s.teacher,
                    'is_lab',    s.is_lab,
+                   'ended_as',  s.ended_as,
+                   'ended_at',  s.ended_at,
                    'slots',     (select count(*) from public.subject_slots sl
                                  where sl.subject_id = s.id),
                    -- The weekly times themselves, not only how many there
@@ -235,7 +240,7 @@ begin
                                     from public.lecture_posts lp
                                     where lp.subject_id = s.id)
                  )
-                 order by s.name
+                 order by (s.ended_at is not null), s.ended_at desc, s.name
                )
         from public.class_subjects s where s.class_id = c.id
       ), '[]'::jsonb),
@@ -689,5 +694,74 @@ grant execute on function public.admin_find(text) to authenticated;
 grant execute on function public.admin_activity(int) to authenticated;
 grant execute on function public.decide_cr(uuid, boolean, text) to authenticated;
 grant execute on function public.admin_act(text, uuid, uuid, uuid) to authenticated;
+
+
+-- ---------------------------------------------------------------------------
+-- A whole class as one file
+-- ---------------------------------------------------------------------------
+--
+-- For the admin page's "Download a copy", before deleting a class or just to
+-- keep one. Everything the class shares, including the lecture notes and the
+-- announcements, so the class could be put back by hand. Names come from
+-- profiles; no push tokens and nothing from anybody's phone.
+create or replace function public.admin_export(p_class uuid)
+returns jsonb language plpgsql security definer stable
+set search_path = public as $fn$
+declare
+  out jsonb;
+begin
+  if not public.is_admin() then
+    raise exception 'not an admin';
+  end if;
+
+  select jsonb_build_object(
+    'class', to_jsonb(c),
+    'crs', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'user_id', cc.user_id,
+               'name',    coalesce(p.display_name, 'Someone')))
+      from public.class_crs cc
+      left join public.profiles p on p.user_id = cc.user_id
+      where cc.class_id = c.id), '[]'::jsonb),
+    'subjects', coalesce((
+      select jsonb_agg(to_jsonb(s) order by s.name)
+      from public.class_subjects s where s.class_id = c.id), '[]'::jsonb),
+    'slots', coalesce((
+      select jsonb_agg(to_jsonb(sl) order by sl.subject_id, sl.weekday, sl.start_minute)
+      from public.subject_slots sl
+      join public.class_subjects s on s.id = sl.subject_id
+      where s.class_id = c.id), '[]'::jsonb),
+    'enrollments', coalesce((
+      select jsonb_agg(to_jsonb(e) || jsonb_build_object(
+               'name', coalesce(p.display_name, 'Someone')))
+      from public.enrollments e
+      join public.class_subjects s on s.id = e.subject_id
+      left join public.profiles p on p.user_id = e.user_id
+      where s.class_id = c.id), '[]'::jsonb),
+    'lectures', coalesce((
+      select jsonb_agg(to_jsonb(l) order by l.lecture_date, l.created_at)
+      from public.lecture_posts l
+      join public.class_subjects s on s.id = l.subject_id
+      where s.class_id = c.id), '[]'::jsonb),
+    'posts', coalesce((
+      select jsonb_agg(to_jsonb(cp) order by cp.created_at)
+      from public.class_posts cp
+      join public.class_subjects s on s.id = cp.subject_id
+      where s.class_id = c.id), '[]'::jsonb),
+    'made_at', now()
+  )
+  into out
+  from public.classes c
+  where c.id = p_class;
+
+  if out is null then
+    raise exception 'That class no longer exists.';
+  end if;
+  return out;
+end;
+$fn$;
+
+revoke all on function public.admin_export(uuid) from public;
+grant execute on function public.admin_export(uuid) to authenticated;
 
 commit;

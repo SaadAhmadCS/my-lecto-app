@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/constants/user_profile.dart';
 import '../../../core/routes/app_router.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/ui/motion.dart';
@@ -36,6 +37,9 @@ class _BecomeCrScreenState extends State<BecomeCrScreen> {
   final _vouch = TextEditingController();
 
   CrStatus _status = CrStatus.unknown;
+
+  /// Nobody could say whether this phone has asked already.
+  bool _unreachable = false;
   bool _loading = true;
   bool _sending = false;
   String? _error;
@@ -63,15 +67,26 @@ class _BecomeCrScreenState extends State<BecomeCrScreen> {
   }
 
   Future<void> _load() async {
+    final name = await UserProfile.name();
     final status = await ClassServer.crStatus();
     if (!mounted) return;
     setState(() {
-      _status = status;
       _loading = false;
+      _sending = false;
+      if (_name.text.isEmpty) _name.text = name;
+      // What was known before is still the best guess there is.
+      _unreachable = status == null && _status.state == CrState.none;
+      if (status == null) return;
+      _status = status;
       if (status.section != null && _section.text.isEmpty) {
         _section.text = status.section!;
       }
     });
+  }
+
+  Future<void> _retry() async {
+    setState(() => _loading = true);
+    await _load();
   }
 
   bool get _ready =>
@@ -98,6 +113,14 @@ class _BecomeCrScreenState extends State<BecomeCrScreen> {
         vouchedBy: _vouch.text,
       );
       Feel.done();
+      if (!mounted) return;
+      // It went, whatever the next question to the server comes back with.
+      setState(
+        () => _status = CrStatus(
+          state: CrState.waiting,
+          section: _section.text.trim(),
+        ),
+      );
       await _load();
     } on ClassError catch (e) {
       if (!mounted) return;
@@ -114,13 +137,19 @@ class _BecomeCrScreenState extends State<BecomeCrScreen> {
     body: SafeArea(
       child: _loading
           ? const Center(child: CircularProgressIndicator())
+          : _unreachable
+          ? _Unreachable(onRetry: _retry)
           : switch (_status.state) {
               CrState.waiting => _Waiting(status: _status, onCheck: _load),
               CrState.verified => _Verified(
                 status: _status,
                 onMade: () async {
                   await _load();
-                  if (mounted) Navigator.of(context).pop(true);
+                  // By name, not by going back: this screen was opened to get
+                  // a class, and now there is one.
+                  if (context.mounted) {
+                    context.pushReplacement(AppRoutes.classManage);
+                  }
                 },
               ),
               CrState.refused || CrState.none => _buildForm(),
@@ -251,6 +280,49 @@ class _BecomeCrScreenState extends State<BecomeCrScreen> {
       ],
     );
   }
+}
+
+/// No answer, so no form.
+///
+/// An empty form here would tell somebody who applied yesterday that their
+/// request was lost, and they would fill it in again.
+class _Unreachable extends StatelessWidget {
+  const _Unreachable({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.fromLTRB(28, 16, 28, 40),
+    children: [
+      const _Back(),
+      const SizedBox(height: 34),
+      const Icon(Icons.wifi_off_rounded, size: 48, color: AppColors.textMuted),
+      const SizedBox(height: 22),
+      const Text(
+        'No answer from the class',
+        textAlign: TextAlign.center,
+        style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900),
+      ),
+      const SizedBox(height: 12),
+      const Text(
+        'Setting up a class needs the internet. Check your connection and '
+        'try again.',
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: 14,
+          height: 1.6,
+          color: AppColors.textSecondary,
+        ),
+      ),
+      const SizedBox(height: 28),
+      PrimaryPillButton(
+        label: 'Try again',
+        icon: Icons.refresh_rounded,
+        onPressed: onRetry,
+      ),
+    ],
+  );
 }
 
 /// Sent, and nobody has looked yet.

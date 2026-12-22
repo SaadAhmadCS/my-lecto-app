@@ -17,17 +17,20 @@ class RecordingFeed {
   /// Recordings, newest first.
   ///
   /// [subjectId] limits to one subject; [limit] caps the rows returned.
+  ///
+  /// Throws when they cannot be read. An empty list is what a new phone has,
+  /// and showing that to somebody with a term of lectures tells them it is
+  /// all gone.
   Future<List<Map<String, dynamic>>> list({
     String? subjectId,
     int? limit,
   }) async {
-    try {
-      final db = await RecordingDatabase.database;
+    final db = await RecordingDatabase.database;
 
-      final rows = await db.rawQuery(
-        '''
+    final rows = await db.rawQuery(
+      '''
         SELECT r.id, r.title, r.created_at, r.total_duration_ms,
-               r.notes_markdown,
+               r.notes_markdown, r.from_note_id,
                s.id AS subject_id, s.name AS subject_name,
                s.color AS subject_color,
                (SELECT COUNT(*) FROM audio_chunks c
@@ -38,14 +41,10 @@ class RecordingFeed {
         ORDER BY r.created_at DESC
         ${limit != null ? 'LIMIT ?' : ''}
       ''',
-        [if (subjectId != null) subjectId, if (limit != null) limit],
-      );
+      [if (subjectId != null) subjectId, if (limit != null) limit],
+    );
 
-      return rows.map(_toCardShape).toList();
-    } catch (e) {
-      debugPrint('RecordingFeed: could not read recordings: $e');
-      return const [];
-    }
+    return rows.map(_toCardShape).toList();
   }
 
   /// How many finished recordings are still waiting for notes.
@@ -91,6 +90,8 @@ class RecordingFeed {
       'createdAt': row['created_at'],
       'totalDurationMs': (row['total_duration_ms'] as int?) ?? 0,
       'notesMarkdown': notes,
+      // Sent by a classmate rather than recorded on this phone.
+      'fromClass': row['from_note_id'] != null,
       '_count': {'chunks': (row['chunk_count'] as int?) ?? 0},
       'subject': subjectId == null
           ? null

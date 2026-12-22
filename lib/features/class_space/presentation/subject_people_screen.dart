@@ -5,6 +5,7 @@ import '../../../core/ui/motion.dart';
 import '../../../shared/widgets/page_title.dart';
 import '../data/class_admin_repo.dart';
 import '../data/class_server.dart';
+import 'class_message.dart';
 
 /// Who takes this subject, and who is waiting to.
 ///
@@ -31,6 +32,7 @@ class _SubjectPeopleScreenState extends State<SubjectPeopleScreen> {
 
   List<Classmate> _people = const [];
   bool _loading = true;
+  String? _error;
   String? _busy;
 
   @override
@@ -40,112 +42,92 @@ class _SubjectPeopleScreenState extends State<SubjectPeopleScreen> {
   }
 
   Future<void> _load() async {
-    final people = await _repo.peopleIn(widget.subjectId);
-    if (!mounted) return;
-    setState(() {
-      _people = people;
-      _loading = false;
-    });
-  }
-
-  Future<void> _act(
-    Classmate person,
-    Future<void> Function() action, {
-    String? said,
-  }) async {
-    setState(() => _busy = person.userId);
-    final messenger = ScaffoldMessenger.of(context);
     try {
-      await action();
-      Feel.done();
-      await _load();
-      if (said != null && mounted) {
-        messenger.showSnackBar(SnackBar(content: Text(said)));
-      }
+      final people = await _repo.peopleIn(widget.subjectId);
+      if (!mounted) return;
+      setState(() {
+        _people = people;
+        _loading = false;
+        _error = null;
+      });
     } on ClassError catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text(e.message)));
-    } finally {
-      if (mounted) setState(() => _busy = null);
+      // Not an empty list. "Nobody has asked yet" shown to a CR with twelve
+      // people waiting sends the wrong message to twelve people.
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = _people.isEmpty ? e.message : null;
+      });
+      if (_people.isNotEmpty) _say(e.message);
     }
   }
 
-  Future<void> _approveAll(List<Classmate> waiting) async {
-    final sure = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        title: Text('Let in all ${waiting.length}?'),
-        content: Text(
-          'Everybody waiting for ${widget.subjectName} gets the timetable, '
-          'the deadlines and the shared notes for it.',
-          style: TextStyle(color: AppColors.textSecondary, height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Let them in'),
-          ),
-        ],
-      ),
-    );
-    if (sure != true) return;
+  void _say(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
 
-    setState(() => _busy = 'all');
+  Future<void> _act(
+    String who,
+    Future<void> Function() action, {
+    required String said,
+  }) async {
+    if (_busy != null) return;
+    setState(() => _busy = who);
     try {
-      // One at a time rather than in a batch: if the fourth fails, the first
-      // three are still in, which is better than all forty being refused
-      // because of one bad row.
-      for (final person in waiting) {
-        await _repo.approve(person);
-      }
+      await action();
       Feel.done();
+      _say(said);
     } on ClassError catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(e.message)));
-      }
+      _say(e.message);
     }
     await _load();
     if (mounted) setState(() => _busy = null);
   }
 
-  Future<void> _remove(Classmate person) async {
-    final sure = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        title: Text(
-          person.isWaiting
-              ? 'Turn down ${person.name}?'
-              : 'Remove ${person.name}?',
-        ),
-        content: Text(
-          person.isWaiting
-              ? 'They will not be let into this subject. They can ask again.'
-              : 'It comes off their timetable and they stop getting what the '
-                    'class shares for it.',
-          style: TextStyle(color: AppColors.textSecondary, height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: FilledButton.styleFrom(backgroundColor: AppColors.error),
-            child: Text(person.isWaiting ? 'Turn down' : 'Remove'),
-          ),
-        ],
-      ),
+  Future<void> _approveAll(List<Classmate> waiting) async {
+    final sure = await askFirst(
+      context,
+      title: 'Let in all ${waiting.length}?',
+      body:
+          'Everybody waiting for ${widget.subjectName} gets the timetable, '
+          'the deadlines and the shared notes for it.',
+      yes: 'Let them in',
     );
-    if (sure != true) return;
-    await _act(person, () => _repo.remove(person));
+    if (!sure) return;
+    await _act(
+      'all',
+      () => _repo.approveWaiting(
+        subjectIds: [widget.subjectId],
+        userIds: [for (final p in waiting) p.userId],
+      ),
+      said: '${waiting.length} people are in',
+    );
+  }
+
+  Future<void> _remove(Classmate person) async {
+    final sure = await askFirst(
+      context,
+      title: person.isWaiting
+          ? 'Turn down ${person.name}?'
+          : 'Remove ${person.name}?',
+      body: person.isWaiting
+          ? 'They will not be let into this subject. They can ask again.'
+          : 'It comes off their timetable and they stop getting what the '
+                'class shares for it. The notes they have stay with them.',
+      yes: person.isWaiting ? 'Turn down' : 'Remove',
+      danger: true,
+    );
+    if (!sure) return;
+    await _act(
+      person.userId,
+      () => _repo.remove(person),
+      said: person.isWaiting
+          ? '${person.name} was turned down'
+          : '${person.name} is out of ${widget.subjectName}',
+    );
   }
 
   @override
@@ -162,127 +144,145 @@ class _SubjectPeopleScreenState extends State<SubjectPeopleScreen> {
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
-                children: [
-                  PageTitle(
-                    title: waiting.isEmpty
-                        ? '${inList.length} '
-                              '${inList.length == 1 ? 'student' : 'students'}'
-                        : '${waiting.length} waiting',
-                    subtitle: waiting.isEmpty
-                        ? recorders == 0
-                              ? 'Nobody is recording this subject yet'
-                              : '$recorders '
-                                    '${recorders == 1 ? 'person records' : 'people record'} '
-                                    'this subject'
-                        : 'They see nothing of this subject until you let '
-                              'them in',
-                  ),
-                  const SizedBox(height: 18),
+                children: _error != null
+                    ? [
+                        ClassMessage(
+                          icon: Icons.cloud_off_rounded,
+                          title: 'Could not load the list',
+                          body: _error!,
+                          action: 'Try again',
+                          onAction: _load,
+                        ),
+                      ]
+                    : [
+                        PageTitle(
+                          title: waiting.isEmpty
+                              ? '${inList.length} '
+                                    '${inList.length == 1 ? 'student' : 'students'}'
+                              : '${waiting.length} waiting',
+                          subtitle: waiting.isEmpty
+                              ? recorders == 0
+                                    ? 'Nobody is recording this subject yet'
+                                    : '$recorders '
+                                          '${recorders == 1 ? 'person records' : 'people record'} '
+                                          'this subject'
+                              : 'They see nothing of this subject until you let '
+                                    'them in',
+                        ),
+                        const SizedBox(height: 18),
 
-                  if (waiting.isNotEmpty) ...[
-                    if (waiting.length > 1) ...[
-                      SizedBox(
-                        width: double.infinity,
-                        child: FilledButton.icon(
-                          onPressed: _busy == null
-                              ? () => _approveAll(waiting)
-                              : null,
-                          icon: const Icon(Icons.done_all_rounded, size: 18),
-                          label: Text(
-                            _busy == 'all'
-                                ? 'Letting them in…'
-                                : 'Let in all ${waiting.length}',
-                            style: const TextStyle(fontWeight: FontWeight.w800),
-                          ),
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(15),
+                        if (waiting.isNotEmpty) ...[
+                          if (waiting.length > 1) ...[
+                            SizedBox(
+                              width: double.infinity,
+                              child: FilledButton.icon(
+                                onPressed: _busy == null
+                                    ? () => _approveAll(waiting)
+                                    : null,
+                                icon: const Icon(
+                                  Icons.done_all_rounded,
+                                  size: 18,
+                                ),
+                                label: Text(
+                                  _busy == 'all'
+                                      ? 'Letting them in…'
+                                      : 'Let in all ${waiting.length}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(15),
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                    ],
-                    for (final person in waiting)
-                      _WaitingRow(
-                        person: person,
-                        busy: _busy == person.userId || _busy == 'all',
-                        onApprove: () => _act(
-                          person,
-                          () => _repo.approve(person),
-                          said: '${person.name} is in',
-                        ),
-                        onRefuse: () => _remove(person),
-                      ),
-                    const SizedBox(height: 24),
-                  ],
-
-                  if (inList.isNotEmpty) ...[
-                    const _Heading('In this subject'),
-                    if (recorders == 0)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
-                        child: Text(
-                          'Pick two or three to record. They record the '
-                          'lecture, run it through their own AI, paste it '
-                          'back — and everyone here gets it.',
-                          style: TextStyle(
-                            fontSize: 12,
-                            height: 1.5,
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                      ),
-                    for (final person in inList)
-                      _MemberRow(
-                        person: person,
-                        busy: _busy == person.userId,
-                        onRecorder: (on) => _act(
-                          person,
-                          () => _repo.setRecorder(person, on),
-                          said: on
-                              ? '${person.name} records ${widget.subjectName}'
-                              : '${person.name} no longer records it',
-                        ),
-                        onRemove: () => _remove(person),
-                      ),
-                  ],
-
-                  if (_people.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 30),
-                      child: Column(
-                        children: [
-                          Icon(
-                            Icons.person_add_alt_rounded,
-                            size: 34,
-                            color: AppColors.textMuted,
-                          ),
-                          const SizedBox(height: 14),
-                          const Text(
-                            'Nobody has asked yet',
-                            style: TextStyle(
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w800,
+                            const SizedBox(height: 16),
+                          ],
+                          for (final person in waiting)
+                            _WaitingRow(
+                              person: person,
+                              busy: _busy == person.userId || _busy == 'all',
+                              onApprove: () => _act(
+                                person.userId,
+                                () => _repo.approve(person),
+                                said: '${person.name} is in',
+                              ),
+                              onRefuse: () => _remove(person),
                             ),
-                          ),
-                          const SizedBox(height: 7),
-                          Text(
-                            'Share the class code with your section and they '
-                            'will turn up here.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              height: 1.5,
-                              color: AppColors.textSecondary,
-                            ),
-                          ),
+                          const SizedBox(height: 24),
                         ],
-                      ),
-                    ),
-                ],
+
+                        if (inList.isNotEmpty) ...[
+                          const _Heading('In this subject'),
+                          if (recorders == 0)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: Text(
+                                'Pick two or three to record. They record the '
+                                'lecture, run it through their own AI, paste it '
+                                'back — and everyone here gets it.',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.5,
+                                  color: AppColors.textSecondary,
+                                ),
+                              ),
+                            ),
+                          for (final person in inList)
+                            _MemberRow(
+                              person: person,
+                              busy: _busy == person.userId,
+                              onRecorder: (on) => _act(
+                                person.userId,
+                                () => _repo.setRecorder(person, on),
+                                said: on
+                                    ? '${person.name} records ${widget.subjectName}'
+                                    : '${person.name} no longer records it',
+                              ),
+                              onRemove: () => _remove(person),
+                            ),
+                        ],
+
+                        if (_people.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 30),
+                            child: Column(
+                              children: [
+                                Icon(
+                                  Icons.person_add_alt_rounded,
+                                  size: 34,
+                                  color: AppColors.textMuted,
+                                ),
+                                const SizedBox(height: 14),
+                                const Text(
+                                  'Nobody has asked yet',
+                                  style: TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                const SizedBox(height: 7),
+                                Text(
+                                  'Share the class code with your section and they '
+                                  'will turn up here.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    height: 1.5,
+                                    color: AppColors.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
               ),
             ),
     );

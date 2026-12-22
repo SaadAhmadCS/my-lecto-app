@@ -25,6 +25,7 @@ import '../../../../shared/widgets/export_options_sheet.dart';
 import '../../../../shared/widgets/primary_pill_button.dart';
 import '../../../../shared/widgets/recording_card.dart';
 import '../../../subjects/data/subject_dao.dart';
+import '../../data/local/parts_progress.dart';
 import '../../data/local/recording_dao.dart';
 import '../../data/local/recording_feed.dart';
 import '../../data/services/recording_deletion_service.dart';
@@ -35,6 +36,7 @@ import '../widgets/lecture_parts_sheet.dart';
 import '../../../../core/telemetry/telemetry.dart';
 import '../../../../core/telemetry/telemetry_events.dart';
 import '../widgets/transcript_search.dart';
+import 'lecture_photos_screen.dart';
 
 /// One recording: its notes, its study guide and its audio.
 ///
@@ -63,6 +65,26 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   );
   ParsedNotes? _localNotes;
 
+  /// There is no such lecture. Reached from an old notification, or from a
+  /// list that was drawn before the lecture was deleted.
+  bool _missing = false;
+
+  /// These notes came from the class rather than from this phone's microphone.
+  bool _fromClass = false;
+
+  /// Who in the class shared it. The join screen promises everyone gets the
+  /// notes "with their name on them", and this page never said whose.
+  String? _sharedBy;
+  bool _hasAudio = false;
+  List<({String path, Duration at})> _photos = const [];
+
+  /// A paste is on its way in. The button is right under the thumb, and the
+  /// second tap used to open the same reply again on top of itself.
+  bool _pasting = false;
+
+  /// Asking the class what it has, or giving it these notes.
+  bool _posting = false;
+
   /// Whether this lecture already had notes when the screen opened. Time to
   /// notes is only meaningful for the first set; pasting a better reply a
   /// week later is not a slower app.
@@ -78,6 +100,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   /// A long lecture goes to the AI in parts; these track how far that got.
   List<LecturePart> _parts = const [];
   final Set<int> _sharedParts = {};
+  bool _sentThisVisit = false;
   final Set<int> _pastedParts = {};
 
   // State
@@ -174,12 +197,28 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
       final row = await _dao.getRecording(widget.recordingId);
       final notes = await _dao.getNotes(widget.recordingId);
       final chunks = await _dao.getChunks(widget.recordingId);
+      final photos = await _dao.getPhotos(widget.recordingId);
+      final progress = await PartsProgress.of(widget.recordingId);
       final subject = row == null
           ? null
           : await _subjectDao.getSubject(row['subject_id'] as String);
 
       if (!mounted) return;
       setState(() {
+        _missing = row == null;
+        _fromClass = row?['from_note_id'] != null;
+        final by = (row?['from_author'] as String?)?.trim();
+        _sharedBy = by == null || by.isEmpty ? null : by;
+        _hasAudio = chunks.isNotEmpty;
+        _photos = [
+          for (final photo in photos)
+            (
+              path: photo['file_path'] as String,
+              at: Duration(milliseconds: (photo['timestamp_ms'] as int?) ?? 0),
+            ),
+        ];
+        _sharedParts.addAll(progress.sent);
+        _pastedParts.addAll(progress.pasted);
         if (notes != null) {
           _localNotes = NotesParser.parse(notes.notesMarkdown);
           _notesExistedBefore = true;
@@ -248,16 +287,14 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         language: await TranscriptionLanguage.load(),
       );
 
-      final shared = await AiShareService.shareToAiApp(
-        recordingId: widget.recordingId,
-        audioPaths: paths,
-        prompt: prompt,
-        subjectLabel: _title,
+      _sayIfNotAllSent(
+        await AiShareService.shareToAiApp(
+          recordingId: widget.recordingId,
+          audioPaths: paths,
+          prompt: prompt,
+          subjectLabel: _title,
+        ),
       );
-
-      if (!shared) {
-        _showSnack('Couldn\'t find the audio files for this recording.');
-      }
     } catch (e) {
       _showSnack(ErrorMessages.from(e, action: 'share this recording'));
     } finally {
@@ -265,10 +302,33 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
     }
   }
 
+  void _sayIfNotAllSent(AiShareResult result) {
+    switch (result) {
+      case AiShareResult.noAudio:
+        _showSnack('The audio of this lecture is not on this phone any more.');
+      case AiShareResult.sentInPart:
+        _showSnack(
+          'Only the first part of the audio could be sent. Restart the phone '
+          'and share it again, or the end of the lecture will be missing from '
+          'the notes.',
+        );
+      case AiShareResult.sent || AiShareResult.cancelled:
+        break;
+    }
+  }
+
+  void _keepProgress() => unawaited(
+    PartsProgress.save(
+      widget.recordingId,
+      sent: _sharedParts,
+      pasted: _pastedParts,
+    ),
+  );
+
   /// Share one part of a long lecture, with a prompt saying which part it is.
   Future<bool> _sharePart(LecturePart part) async {
     try {
-      final shared = await AiShareService.shareToAiApp(
+      final result = await AiShareService.shareToAiApp(
         recordingId: widget.recordingId,
         audioPaths: part.chunkPaths,
         prompt: AiShareService.buildPrompt(
@@ -283,7 +343,8 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         ),
         subjectLabel: '$_title · ${part.label}',
       );
-      if (shared) {
+      _sayIfNotAllSent(result);
+      if (result.wentOut) {
         // The first part leaving is the start of the flow; the rest are
         // progress through it.
         if (_sharedParts.isEmpty) {
@@ -300,9 +361,11 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
             'parts': _parts.length,
           }),
         );
+        _sentThisVisit = true;
         if (mounted) setState(() => _sharedParts.add(part.index));
+        _keepProgress();
       }
-      return shared;
+      return result.wentOut;
     } catch (e) {
       _showSnack(ErrorMessages.from(e, action: 'share this part'));
       return false;
@@ -317,13 +380,21 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
       pasted: _pastedParts,
       onShare: _sharePart,
       onPaste: (part) async {
-        // The first part pasted starts the notes over — the student is
-        // redoing the lecture — and the rest are added to it.
-        final saved = await _pasteNotesFromClipboard(
-          addToExisting: _pastedParts.isNotEmpty && _summaryContent != null,
+        final done = await _pasteNotesFromClipboard(
+          // Going back to a part that is in already means the reply is better
+          // this time. Any other part is the next piece of the lecture.
+          suggestAdding: !_pastedParts.contains(part.index),
         );
-        if (saved && mounted) setState(() => _pastedParts.add(part.index));
-        return saved;
+        if (done == null) return false;
+        if (mounted) {
+          setState(() {
+            // Replacing all the notes with one part leaves only that part.
+            if (done == PasteChoice.replace) _pastedParts.clear();
+            _pastedParts.add(part.index);
+          });
+        }
+        _keepProgress();
+        return true;
       },
     );
   }
@@ -370,7 +441,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   /// have a button. Only counted when this visit did the sharing, so coming
   /// back to a half-finished lecture is not reported as a fresh failure.
   void _recordShareAbandonedIfSo() {
-    if (_sharedParts.isEmpty) return;
+    if (!_sentThisVisit) return;
     if (_pastedParts.isNotEmpty) return;
     if (_localNotes != null) return;
     unawaited(
@@ -383,11 +454,24 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   }
 
   /// Take the AI's reply off the clipboard and turn it into this recording's
-  /// notes.
+  /// notes. Says what was done with it, or null when nothing was.
   ///
-  /// With [addToExisting] the reply is added to the notes already here,
-  /// which is how a lecture shared in parts is put back together.
-  Future<bool> _pasteNotesFromClipboard({bool addToExisting = false}) async {
+  /// A lecture that has notes already is never guessed about. The student is
+  /// asked whether this is more of them or a better version, with
+  /// [suggestAdding] saying which is likelier.
+  Future<PasteChoice?> _pasteNotesFromClipboard({
+    bool suggestAdding = false,
+  }) async {
+    if (_pasting) return null;
+    _pasting = true;
+    try {
+      return await _paste(suggestAdding: suggestAdding);
+    } finally {
+      _pasting = false;
+    }
+  }
+
+  Future<PasteChoice?> _paste({required bool suggestAdding}) async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     // Nothing is done yet, whatever boxes the AI ticked.
     final text = NotesParser.untickAll(data?.text?.trim() ?? '');
@@ -397,7 +481,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         Telemetry.i.record(Ev.notesParseFailed, {'reason': 'clipboard_empty'}),
       );
       _showSnack('Copy your AI\'s reply first, then tap Paste notes.');
-      return false;
+      return null;
     }
     if (text.length < 40) {
       unawaited(
@@ -407,26 +491,26 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         }),
       );
       _showSnack('That looks too short to be a set of notes.');
-      return false;
+      return null;
     }
 
     final existing = _summaryContent;
-    final combined = addToExisting && existing != null
-        ? '$existing\n\n$text'
-        : text;
+    final transcriptBefore = _transcriptContent;
     final parsed = NotesParser.parse(text);
 
-    if (!mounted) return false;
+    if (!mounted) return null;
     // Show what is about to be saved first. A stray tap used to overwrite a
     // lecture's notes with whatever happened to be on the clipboard.
-    final confirmed = await PasteNotesSheet.show(
+    final choice = await PasteNotesSheet.show(
       context,
       notes: parsed,
       markdownStyle: _markdownStyleSheet(context),
-      replacesExisting: _localNotes != null && !addToExisting,
-      addsToExisting: addToExisting && existing != null,
+      hasNotes: existing != null,
+      suggestAdding: suggestAdding,
     );
-    if (!confirmed || !mounted) return false;
+    if (choice == null || !mounted) return null;
+    final adding = choice == PasteChoice.add && existing != null;
+    final combined = adding ? '$existing\n\n$text' : text;
 
     try {
       final merged = NotesParser.parse(combined);
@@ -436,11 +520,11 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         transcriptMarkdown: merged.transcript,
       );
 
-      if (!mounted) return false;
+      if (!mounted) return choice;
       setState(() {
         _localNotes = merged;
         _summaryContent = combined;
-        if (parsed.hasTranscript) _transcriptContent = parsed.transcript;
+        if (merged.hasTranscript) _transcriptContent = merged.transcript;
         // Built from the old notes; the next search rebuilds it.
         _searchIndex = null;
         _processingStatus = RecordingFeed.ready;
@@ -451,21 +535,67 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         _recordNotesSaved(
           parsed: parsed,
           chars: text.length,
-          addedToExisting: addToExisting,
+          addedToExisting: adding,
         ),
       );
 
-      _showSnack(
-        !parsed.isStructured
-            ? 'Notes saved, though they did not follow the expected format.'
-            : addToExisting
-            ? 'Added to this lecture\'s notes.'
-            : 'Notes saved.',
-      );
-      return true;
+      if (choice == PasteChoice.replace && existing != null) {
+        _offerUndo(notes: existing, transcript: transcriptBefore);
+      } else {
+        _showSnack(
+          !parsed.isStructured
+              ? 'Notes saved, though they did not follow the expected format.'
+              : adding
+              ? 'Added to this lecture\'s notes.'
+              : 'Notes saved.',
+        );
+      }
+      return choice;
     } catch (e) {
       _showSnack(ErrorMessages.from(e, action: 'save these notes'));
-      return false;
+      return null;
+    }
+  }
+
+  /// The notes that were just replaced, one tap away for a while.
+  ///
+  /// They exist nowhere else. A student who pastes Tuesday's reply into
+  /// Monday's lecture sees it the moment it is done, not before.
+  void _offerUndo({required String notes, required String? transcript}) {
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: const Text('Notes replaced.'),
+          duration: const Duration(seconds: 12),
+          // A message with a button stays up until it is answered unless told
+          // otherwise, and this one lies over the audio player.
+          persist: false,
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () => _putBack(notes: notes, transcript: transcript),
+          ),
+        ),
+      );
+  }
+
+  Future<void> _putBack({required String notes, String? transcript}) async {
+    try {
+      await _dao.saveNotes(
+        id: widget.recordingId,
+        notesMarkdown: notes,
+        transcriptMarkdown: transcript,
+      );
+      if (!mounted) return;
+      setState(() {
+        _summaryContent = notes;
+        _localNotes = NotesParser.parse(notes);
+        _transcriptContent = transcript;
+        _searchIndex = null;
+      });
+      _showSnack('The notes you had are back.');
+    } catch (e) {
+      _showSnack(ErrorMessages.from(e, action: 'bring the notes back'));
     }
   }
 
@@ -490,6 +620,14 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
       );
     } catch (e) {
       debugPrint('RecordingDetail: failed to persist task toggle: $e');
+      if (!mounted) return;
+      // A tick that is only on the screen comes undone by itself later, and
+      // then nothing the app says is done can be believed.
+      setState(() {
+        _summaryContent = current;
+        _localNotes = NotesParser.parse(current);
+      });
+      _showSnack(ErrorMessages.from(e, action: 'save that tick'));
     }
   }
 
@@ -632,11 +770,10 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   }
 
   /// The class subject this lecture belongs to, if the class has one.
-  ///
-  /// Matched by name: the lecture is filed under a folder on this phone, which
-  /// the class server has never heard of.
-  EnrolledSubject? get _classSubject =>
-      const LecturePostsRepo().subjectFor(_subject?['name'] as String?);
+  EnrolledSubject? get _classSubject => const LecturePostsRepo().subjectFor(
+    _subject?['name'] as String?,
+    classSubjectId: _subject?['classSubjectId'] as String?,
+  );
 
   /// Send this lecture's notes to everyone who takes the subject.
   ///
@@ -646,107 +783,117 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   Future<void> _shareWithClass() async {
     final notes = _summaryContent;
     final subject = _classSubject;
-    if (notes == null || subject == null) return;
+    if (notes == null || subject == null || _posting) return;
+    setState(() => _posting = true);
+    try {
+      await _post(notes, subject);
+    } on ClassError catch (e) {
+      _showSnack(e.message);
+    } finally {
+      if (mounted) setState(() => _posting = false);
+    }
+  }
 
+  Future<void> _post(String notes, EnrolledSubject subject) async {
+    const repo = LecturePostsRepo();
     final when = _recordedAt ?? DateTime.now();
-    final messenger = ScaffoldMessenger.of(context);
 
     // Asked before anything is written, and before the confirmation, so the
     // answer to "has somebody already done this?" arrives while it can still
     // save an evening rather than after one.
-    final already = await const LecturePostsRepo().alreadyPosted(
-      subjectId: subject.subjectId,
-      lectureDate: when,
+    final posted = await repo.postedOn(subjectId: subject.subjectId, day: when);
+    if (!mounted) return;
+    final (:same, :unsure) = LecturePostsRepo.sameClass(
+      posted,
+      slots: subject.slots,
+      at: when,
     );
+
+    // The one this would replace, if it turns out to be the same class.
+    var there = same;
+    if (there == null && unsure != null) {
+      // The subject meets twice today and the other lecture does not say
+      // which of the two it was. Only somebody who was there can.
+      final sameOne = await _ask(
+        title: 'Is it the same class?',
+        body:
+            '${unsure.authorIsMe ? 'You' : unsure.author} already shared a '
+            '${subject.name} lecture for this day, "${unsure.title}". This '
+            'subject meets more than once that day.',
+        no: 'A different class',
+        yes: 'The same one',
+      );
+      if (sameOne == null) return;
+      if (sameOne) there = unsure;
+    }
     if (!mounted) return;
 
-    if (already != null && !already.authorIsMe) {
-      await showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          backgroundColor: AppColors.surface,
-          title: const Text('Already done'),
-          content: Text(
-            '${already.author} posted this lecture for '
-            '${subject.name} already, so your class has it. '
-            'Thanks for stepping up — nothing else needed.',
-            style: const TextStyle(fontSize: 14, height: 1.5),
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Got it'),
-            ),
-          ],
-        ),
+    if (there != null && !there.authorIsMe) {
+      final anyway = await _ask(
+        title: 'Your class has this one',
+        body:
+            '${there.author} shared "${there.title}" for ${subject.name} on '
+            'this day, so there is nothing you need to do. Share yours as well '
+            'only if it is a different lecture, or theirs is missing a lot.',
+        no: 'Share mine too',
+        yes: 'Leave it',
       );
-      return;
+      if (anyway != false) return;
+      there = null;
+    } else {
+      final go = await _ask(
+        title: there != null ? 'Replace your notes?' : 'Share these notes?',
+        body: there != null
+            ? 'Everyone who takes ${subject.name} will see this version '
+                  'instead of the one you shared before.'
+            : 'Everyone who takes ${subject.name} gets these notes, with your '
+                  'name on them. The assignments and quizzes in them turn up '
+                  'in their app.\n\nOnly the notes go. Not the recording, and '
+                  'not the word-for-word transcript.',
+        no: 'Cancel',
+        yes: there != null ? 'Replace' : 'Share',
+      );
+      if (go != true) return;
     }
 
-    final replacing = already != null && already.authorIsMe;
-    final go = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        title: Text(replacing ? 'Replace your notes?' : 'Share these notes?'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              replacing
-                  ? 'Everyone who takes ${subject.name} will see this version '
-                        'instead of the one you posted.'
-                  : 'Everyone who takes ${subject.name} gets these notes, with '
-                        'your name on them — and the tasks and quizzes in them '
-                        'turn up in their app.',
-              style: const TextStyle(fontSize: 14, height: 1.5),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'The recording itself is not shared — only the notes.',
-              style: TextStyle(
-                fontSize: 12.5,
-                height: 1.45,
-                color: AppColors.textSecondary,
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(replacing ? 'Replace' : 'Share'),
-          ),
-        ],
-      ),
+    await repo.publish(
+      subjectId: subject.subjectId,
+      recordedAt: when,
+      title: _title,
+      notesMarkdown: notes,
+      hasTranscript: (_transcriptContent ?? '').trim().isNotEmpty,
+      minutes: _duration?.inMinutes,
+      replace: there,
     );
-    if (go != true || !mounted) return;
-
-    try {
-      await const LecturePostsRepo().publish(
-        subjectId: subject.subjectId,
-        lectureDate: when,
-        title: _title,
-        // The stored notes keep section names as plain lines, which renders
-        // as one unbroken wall of text for whoever reads them. Putting the
-        // markdown headings back is what makes them scannable.
-        notesMarkdown: NotesParser.withMarkdownHeadings(notes),
-        hasTranscript: (_transcriptContent ?? '').trim().isNotEmpty,
-        minutes: _duration?.inMinutes,
-      );
-      Feel.done();
-      messenger.showSnackBar(
-        SnackBar(content: Text('Sent to everyone taking ${subject.name}')),
-      );
-    } on ClassError catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text(e.message)));
-    }
+    Feel.done();
+    _showSnack('Sent to everyone taking ${subject.name}');
   }
+
+  /// One question with two answers. Null when they tapped outside it, which
+  /// is neither.
+  Future<bool?> _ask({
+    required String title,
+    required String body,
+    required String no,
+    required String yes,
+  }) => showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      backgroundColor: AppColors.surface,
+      title: Text(title),
+      content: Text(body, style: const TextStyle(fontSize: 14, height: 1.5)),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: Text(no),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: Text(yes),
+        ),
+      ],
+    ),
+  );
 
   void _showSnack(String message) {
     if (!mounted) return;
@@ -787,7 +934,9 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
       ),
       builder: (ctx) => SafeArea(
         child: FutureBuilder<List<Map<String, dynamic>>>(
-          future: _subjectDao.listSubjects(),
+          // Past semesters too, after this one's: a lecture filed in the
+          // wrong course last term is still worth moving.
+          future: _subjectDao.listSubjects(past: true),
           builder: (ctx, snapshot) {
             if (snapshot.connectionState != ConnectionState.done) {
               return const Padding(
@@ -807,7 +956,10 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
               );
             }
 
-            final subjects = snapshot.data!;
+            final subjects = [
+              ...snapshot.data!.where((s) => s['endedAs'] == null),
+              ...snapshot.data!.where((s) => s['endedAs'] != null),
+            ];
             return ListView(
               shrinkWrap: true,
               padding: const EdgeInsets.symmetric(vertical: AppSpacing.base),
@@ -833,6 +985,9 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                       color: _parseColor(subject['color'] as String?),
                     ),
                     title: Text(subject['name'] as String? ?? 'Untitled'),
+                    subtitle: subject['endedAs'] == null
+                        ? null
+                        : Text(subject['endedAs'] as String),
                     trailing: subject['id'] == currentSubjectId
                         ? const Icon(
                             Icons.check_rounded,
@@ -869,11 +1024,16 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: AppColors.darkSurface,
-        title: const Text('Delete Recording'),
-        // This device holds the only copy there is.
-        content: const Text(
-          'Delete this recording? The audio and notes are only on this '
-          'device, so this cannot be undone.',
+        title: Text(
+          _fromClass ? 'Remove this lecture?' : 'Delete this lecture?',
+        ),
+        content: Text(
+          _fromClass
+              ? 'These notes came from your class. They come off this phone '
+                    'and do not arrive again.'
+              // This device holds the only copy there is.
+              : 'The audio, photos and notes are only on this phone, so this '
+                    'cannot be undone.',
         ),
         actions: [
           TextButton(
@@ -888,17 +1048,25 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
         ],
       ),
     );
-    if (confirm != true) return;
+    if (confirm != true || !mounted) return;
 
+    final messenger = ScaffoldMessenger.of(context);
     try {
       await _deleter.delete(widget.recordingId);
       if (!mounted) return;
-      Navigator.of(context).pop();
-      _showSnack('Recording deleted');
+      _leave();
+      messenger
+        ..clearSnackBars()
+        ..showSnackBar(const SnackBar(content: Text('Lecture deleted')));
     } catch (e) {
       _showSnack(ErrorMessages.from(e, action: 'delete the recording'));
     }
   }
+
+  /// Back to wherever this was opened from. Opened from a notification with
+  /// the app closed, that is nowhere, and going back to it is a black screen.
+  void _leave() =>
+      context.canPop() ? context.pop() : context.go(AppRoutes.home);
 
   static Color _parseColor(String? hex) {
     try {
@@ -909,31 +1077,34 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope(
+    // Back out of the search first, then out of the lecture.
+    canPop: !_isSearching,
+    onPopInvokedWithResult: (left, _) {
+      if (!left) _closeSearch();
+    },
+    child: _buildPage(context),
+  );
+
+  Widget _buildPage(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
         // Always offer a way out. Arriving from a notification tap on a cold
         // start leaves nothing to pop, which previously stranded the user here.
-        leading: _isSearching
-            ? null
-            : IconButton(
-                icon: const Icon(Icons.arrow_back_rounded),
-                tooltip: 'Back',
-                onPressed: () {
-                  if (context.canPop()) {
-                    context.pop();
-                  } else {
-                    context.go(AppRoutes.home);
-                  }
-                },
-              ),
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_rounded),
+          tooltip: _isSearching ? 'Close search' : 'Back',
+          onPressed: _isSearching ? _closeSearch : _leave,
+        ),
         backgroundColor: AppColors.background,
         surfaceTintColor: Colors.transparent,
         // The title lives in the header below, big; the bar stays for actions.
         title: _isSearching ? _buildSearchField() : null,
         actions: _isSearching
             ? _buildSearchActions()
+            : _missing || _isLoading
+            ? null
             : [
                 if (_processingStatus == RecordingFeed.ready &&
                     _searchText != null)
@@ -967,14 +1138,16 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                         title: Text('Move to…'),
                       ),
                     ),
-                    // Only offered once there are notes worth reading, and
-                    // only to somebody actually in a class.
                     // Only once there are notes worth reading, and only for
-                    // a subject the class actually shares.
-                    if (_summaryContent != null && _classSubject != null)
-                      const PopupMenuItem(
+                    // a subject the class actually shares. Not for what the
+                    // class sent in the first place.
+                    if (_summaryContent != null &&
+                        _classSubject != null &&
+                        !_fromClass)
+                      PopupMenuItem(
+                        enabled: !_posting,
                         value: _DetailAction.shareWithClass,
-                        child: ListTile(
+                        child: const ListTile(
                           leading: Icon(Icons.groups_rounded),
                           title: Text('Share with class'),
                         ),
@@ -988,19 +1161,20 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                           title: Text('Copy notes'),
                         ),
                       ),
-                    PopupMenuItem(
-                      value: _parts.length > 1
-                          ? _DetailAction.shareInParts
-                          : _DetailAction.shareToAi,
-                      child: ListTile(
-                        leading: const Icon(Icons.ios_share_rounded),
-                        title: Text(
-                          _parts.length > 1
-                              ? 'Share audio in parts'
-                              : 'Share audio to your AI',
+                    if (_hasAudio)
+                      PopupMenuItem(
+                        value: _parts.length > 1
+                            ? _DetailAction.shareInParts
+                            : _DetailAction.shareToAi,
+                        child: ListTile(
+                          leading: const Icon(Icons.ios_share_rounded),
+                          title: Text(
+                            _parts.length > 1
+                                ? 'Share audio in parts'
+                                : 'Share audio to your AI',
+                          ),
                         ),
                       ),
-                    ),
                     const PopupMenuItem(
                       value: _DetailAction.pasteNotes,
                       child: ListTile(
@@ -1052,7 +1226,29 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
     }
 
     if (_error != null) {
-      return _buildErrorState();
+      return _buildProblem(
+        icon: Icons.error_outline_rounded,
+        title: 'Could not open this lecture',
+        body: _error!,
+        action: 'Try again',
+        onAction: () {
+          setState(() {
+            _isLoading = true;
+            _error = null;
+          });
+          _load();
+        },
+      );
+    }
+
+    if (_missing) {
+      return _buildProblem(
+        icon: Icons.delete_outline_rounded,
+        title: 'This lecture is not on this phone',
+        body: 'It was deleted, or it was never saved here.',
+        action: 'Go back',
+        onAction: _leave,
+      );
     }
 
     if (_processingStatus == RecordingFeed.ready) {
@@ -1180,6 +1376,8 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                 chip(Icons.event_rounded, days[recordedAt.weekday - 1]),
               if (duration != null)
                 chip(Icons.timer_outlined, formatRecordingDuration(duration)),
+              if (_sharedBy != null)
+                chip(Icons.person_outline_rounded, 'From $_sharedBy'),
               if (_localNotes?.assignments.isNotEmpty ?? false)
                 chip(
                   Icons.assignment_rounded,
@@ -1191,6 +1389,15 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                   Icons.quiz_rounded,
                   '${_localNotes!.quizzes.length} '
                   'quiz${_localNotes!.quizzes.length == 1 ? '' : 'zes'}',
+                ),
+              if (_photos.isNotEmpty)
+                GestureDetector(
+                  onTap: () => LecturePhotosScreen.open(context, _photos),
+                  child: chip(
+                    Icons.photo_library_rounded,
+                    '${_photos.length} '
+                    '${_photos.length == 1 ? 'photo' : 'photos'}',
+                  ),
                 ),
               // Ticking this is what clears the lecture from the study
               // reminder, so it sits with the other facts about the lecture
@@ -1386,43 +1593,59 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
                   ],
                 ),
                 const SizedBox(height: 18),
-                _StepRow(
-                  number: '1',
-                  text: _parts.length > 1
-                      ? 'Share part 1 — the instructions go with it. A long '
-                            'lecture goes over in parts, or the AI skims it.'
-                      : 'Share the audio — the instructions go with it.',
-                ),
-                _StepRow(
-                  number: '2',
-                  text:
-                      'In a NEW chat, pick '
-                      '${AiShareService.audioCapableApps.join(', ')}, '
-                      'wait for the upload, then send.',
-                ),
-                _StepRow(
-                  number: '3',
-                  text: _parts.length > 1
-                      ? 'Copy the whole reply, paste it back, then do the '
-                            'next part.'
-                      : 'Copy the whole reply and tap Paste notes.',
-                ),
-                const SizedBox(height: 8),
-                if (_parts.length > 1)
-                  PrimaryPillButton(
-                    label: 'Share in ${_parts.length} parts',
-                    icon: Icons.ios_share_rounded,
-                    onPressed: _openParts,
+                if (!_hasAudio)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: AppSpacing.md),
+                    child: Text(
+                      'The audio of this lecture is not on this phone. If you '
+                      'have notes for it, copy them and paste them here.',
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 1.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.inkCoral,
+                      ),
+                    ),
                   )
-                else
-                  PrimaryPillButton(
-                    label: _isSharing
-                        ? 'Preparing audio…'
-                        : 'Share audio to your AI',
-                    icon: Icons.ios_share_rounded,
-                    onPressed: _isSharing ? null : _shareToAiApp,
+                else ...[
+                  _StepRow(
+                    number: '1',
+                    text: _parts.length > 1
+                        ? 'Share part 1 — the instructions go with it. A long '
+                              'lecture goes over in parts, or the AI skims it.'
+                        : 'Share the audio — the instructions go with it.',
                   ),
-                const SizedBox(height: 10),
+                  _StepRow(
+                    number: '2',
+                    text:
+                        'In a NEW chat, pick '
+                        '${AiShareService.audioCapableApps.join(', ')}, '
+                        'wait for the upload, then send.',
+                  ),
+                  _StepRow(
+                    number: '3',
+                    text: _parts.length > 1
+                        ? 'Copy the whole reply, paste it back, then do the '
+                              'next part.'
+                        : 'Copy the whole reply and tap Paste notes.',
+                  ),
+                  const SizedBox(height: 8),
+                  if (_parts.length > 1)
+                    PrimaryPillButton(
+                      label: 'Share in ${_parts.length} parts',
+                      icon: Icons.ios_share_rounded,
+                      onPressed: _openParts,
+                    )
+                  else
+                    PrimaryPillButton(
+                      label: _isSharing
+                          ? 'Preparing audio…'
+                          : 'Share audio to your AI',
+                      icon: Icons.ios_share_rounded,
+                      onPressed: _isSharing ? null : _shareToAiApp,
+                    ),
+                  const SizedBox(height: 10),
+                ],
                 SizedBox(
                   width: double.infinity,
                   height: 52,
@@ -1446,26 +1669,27 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
             ),
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(28, 14, 28, 0),
-          child: Text(
-            long
-                // A free Gemini account caps audio at 10 minutes. Without
-                // this the rejection looks like a bug in this app.
-                ? 'This one is ${_duration!.inMinutes} minutes. Gemini takes '
-                      '${_freeTierAudioLimit.inMinutes} minutes of audio on a '
-                      'free account — 3 hours on a paid plan. ChatGPT can\'t '
-                      'take audio at all.'
-                : 'ChatGPT can\'t take audio, so it won\'t appear in the '
-                      'share sheet.',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 12,
-              height: 1.45,
-              color: long ? AppColors.warning : AppColors.textMuted,
+        if (_hasAudio)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(28, 14, 28, 0),
+            child: Text(
+              long
+                  // A free Gemini account caps audio at 10 minutes. Without
+                  // this the rejection looks like a bug in this app.
+                  ? 'This one is ${_duration!.inMinutes} minutes. Gemini takes '
+                        '${_freeTierAudioLimit.inMinutes} minutes of audio on a '
+                        'free account — 3 hours on a paid plan. ChatGPT can\'t '
+                        'take audio at all.'
+                  : 'ChatGPT can\'t take audio, so it won\'t appear in the '
+                        'share sheet.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.45,
+                color: long ? AppColors.warning : AppColors.textMuted,
+              ),
             ),
           ),
-        ),
       ],
     );
   }
@@ -1486,7 +1710,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
     return StructuredNotesView(
       notes: parsed,
       markdownStyle: _markdownStyleSheet(context),
-      onToggleTask: parsed.tasks.isEmpty ? null : _toggleTask,
+      onToggleTask: _toggleTask,
       onOpenStudyGuide: () => _tabController.animateTo(1),
       onPlayAt: _jump.playFrom,
     );
@@ -1526,24 +1750,37 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
             ),
           ),
           const SizedBox(height: 6),
-          const Text(
-            'These notes were made before study guides. Share the audio to '
-            'your AI again and paste its reply to get everything that was '
-            'taught, topic by topic.',
+          Text(
+            _hasAudio
+                ? 'Your AI left it out of its reply. Share the audio again and '
+                      'paste the new reply to get everything that was taught, '
+                      'topic by topic.'
+                : 'These notes came without one. Everything there is, is under '
+                      'Notes.',
             textAlign: TextAlign.center,
-            style: TextStyle(
+            style: const TextStyle(
               fontSize: 13.5,
               height: 1.5,
               color: AppColors.textSecondary,
             ),
           ),
           const SizedBox(height: 20),
-          PrimaryPillButton(
-            label: _isSharing ? 'Preparing audio…' : 'Share audio to your AI',
-            icon: Icons.ios_share_rounded,
-            onPressed: _isSharing ? null : _shareToAiApp,
-          ),
-          const SizedBox(height: 10),
+          if (_hasAudio) ...[
+            PrimaryPillButton(
+              label: _parts.length > 1
+                  ? 'Share in ${_parts.length} parts'
+                  : _isSharing
+                  ? 'Preparing audio…'
+                  : 'Share audio to your AI',
+              icon: Icons.ios_share_rounded,
+              onPressed: _parts.length > 1
+                  ? _openParts
+                  : _isSharing
+                  ? null
+                  : _shareToAiApp,
+            ),
+            const SizedBox(height: 10),
+          ],
           SizedBox(
             height: 52,
             child: OutlinedButton.icon(
@@ -1641,48 +1878,39 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen>
     );
   }
 
-  Widget _buildErrorState() {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(AppSpacing.xl),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              Icons.wifi_off_rounded,
-              size: 48,
-              color: AppColors.textTertiaryDark,
-            ),
-            const SizedBox(height: AppSpacing.base),
-            Text(
-              'Connection Error',
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            Text(
-              _error ?? ErrorMessages.generic,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: AppColors.textSecondaryDark,
-              ),
-            ),
-            const SizedBox(height: AppSpacing.xl),
-            OutlinedButton.icon(
-              onPressed: () {
-                setState(() {
-                  _isLoading = true;
-                  _error = null;
-                });
-                _load();
-              },
-              icon: const Icon(Icons.refresh_rounded),
-              label: const Text('Retry'),
-            ),
-          ],
-        ),
+  Widget _buildProblem({
+    required IconData icon,
+    required String title,
+    required String body,
+    required String action,
+    required VoidCallback onAction,
+  }) => Center(
+    child: Padding(
+      padding: const EdgeInsets.all(AppSpacing.xl),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 48, color: AppColors.textMuted),
+          const SizedBox(height: AppSpacing.base),
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          Text(
+            body,
+            textAlign: TextAlign.center,
+            style: Theme.of(
+              context,
+            ).textTheme.bodyMedium?.copyWith(color: AppColors.textSecondary),
+          ),
+          const SizedBox(height: AppSpacing.xl),
+          OutlinedButton(onPressed: onAction, child: Text(action)),
+        ],
       ),
-    );
-  }
+    ),
+  );
 
   // ─── Helpers ─────────────────────────────────────────────────
 

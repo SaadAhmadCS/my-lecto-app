@@ -25,8 +25,9 @@ import 'telemetry_uploader.dart';
 /// analytics fails, the app carries on: nobody's lecture is worth an error
 /// dialog about an event queue.
 class Telemetry {
-  Telemetry({TelemetryOutbox? outbox, this.clock})
-    : _outbox = outbox ?? TelemetryOutbox();
+  Telemetry({TelemetryOutbox? outbox, TelemetryUploader? uploader, this.clock})
+    : _outbox = outbox ?? TelemetryOutbox(),
+      _uploader = uploader;
 
   static Telemetry i = Telemetry();
 
@@ -174,7 +175,11 @@ class Telemetry {
     var serverCleared = true;
     try {
       // Read the id before the local wipe, or there is nothing to delete by.
-      final id = _installId ?? await installId();
+      // Straight from where it is kept: installId() answers null once sharing
+      // is off, so somebody who turned it off and then asked for their data
+      // to go was told "Deleted" while every row stayed on the server.
+      final kept = await SharedPreferences.getInstance();
+      final id = _installId ?? kept.getString(_installIdKey);
       if (id != null) {
         serverCleared = await uploader.deleteEverythingFor(id);
       }

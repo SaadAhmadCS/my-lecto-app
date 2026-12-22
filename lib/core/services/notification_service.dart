@@ -26,10 +26,31 @@ class NotificationService {
     priority: Priority.high,
   );
 
+  /// What the class shared overnight. Worth seeing, not worth a buzz.
+  static const classNews = AndroidNotificationDetails(
+    'lecto_class',
+    'Your class',
+    channelDescription: 'Lectures and deadlines your class shared with you',
+  );
+
+  /// What a CR marked urgent.
+  ///
+  /// Its own channel, because Android fixes how loud one is when it is first
+  /// made and never lets the app change it. Sharing the quiet one meant "class
+  /// cancelled, starting now" slid into the drawer without a sound.
+  static const classUrgent = AndroidNotificationDetails(
+    'lecto_class_urgent',
+    'Urgent from your CR',
+    channelDescription: 'A cancelled class, a moved deadline, a surprise quiz',
+    importance: Importance.high,
+    priority: Priority.high,
+    category: AndroidNotificationCategory.social,
+  );
+
   Future<void> initialize() async {
     await _plugin.initialize(
       settings: const InitializationSettings(
-        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        android: AndroidInitializationSettings('ic_stat_lecto'),
         iOS: DarwinInitializationSettings(
           requestAlertPermission: false,
           requestBadgePermission: false,
@@ -41,6 +62,29 @@ class NotificationService {
         if (payload != null) onTapped?.call(payload);
       },
     );
+    await _makeChannel(classUrgent);
+  }
+
+  /// Made before anything is sent on it: with the app closed it is Android
+  /// that draws a push, and it falls back to a silent one when it does not
+  /// know the channel.
+  Future<void> _makeChannel(AndroidNotificationDetails details) async {
+    try {
+      await _plugin
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >()
+          ?.createNotificationChannel(
+            AndroidNotificationChannel(
+              details.channelId,
+              details.channelName,
+              description: details.channelDescription,
+              importance: details.importance,
+            ),
+          );
+    } catch (e) {
+      debugPrint('NotificationService: could not make a channel: $e');
+    }
   }
 
   /// Payload of the notification that launched the app, if any.

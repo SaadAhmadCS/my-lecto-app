@@ -135,97 +135,103 @@ class _CreateSubjectSheetState extends State<_CreateSubjectSheet> {
         top: AppSpacing.xl,
         bottom: MediaQuery.of(context).viewInsets.bottom + AppSpacing.xl,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Center(
-            child: Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: AppColors.border,
-                borderRadius: BorderRadius.circular(2),
+      // Scrolls when the keyboard leaves too little room. On a short phone
+      // the button to save was under the keyboard, with no way to reach it.
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppColors.border,
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: AppSpacing.xl),
-          Text(
-            _isEditing ? (_isLab ? 'Edit lab' : 'Edit subject') : 'New subject',
-            style: Theme.of(
-              context,
-            ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: AppSpacing.xl),
-          TextField(
-            controller: _nameController,
-            autofocus: !_isEditing,
-            textCapitalization: TextCapitalization.words,
-            textInputAction: TextInputAction.next,
-            decoration: InputDecoration(
-              hintText: 'Subject name (e.g. Calculus)',
-              prefixIcon: Icon(
-                _isLab ? Icons.science_outlined : Icons.book_outlined,
+            const SizedBox(height: AppSpacing.xl),
+            Text(
+              _isEditing
+                  ? (_isLab ? 'Edit lab' : 'Edit subject')
+                  : 'New subject',
+              style: Theme.of(
+                context,
+              ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: AppSpacing.xl),
+            TextField(
+              controller: _nameController,
+              autofocus: !_isEditing,
+              textCapitalization: TextCapitalization.words,
+              textInputAction: TextInputAction.next,
+              decoration: InputDecoration(
+                hintText: 'Subject name (e.g. Calculus)',
+                prefixIcon: Icon(
+                  _isLab ? Icons.science_outlined : Icons.book_outlined,
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: AppSpacing.md),
-          TextField(
-            controller: _teacherController,
-            textCapitalization: TextCapitalization.words,
-            onSubmitted: (_) => _create(),
-            decoration: InputDecoration(
-              hintText: _isLab
-                  ? 'Lab teacher (optional)'
-                  : 'Teacher (optional)',
-              prefixIcon: const Icon(Icons.person_outline_rounded),
+            const SizedBox(height: AppSpacing.md),
+            TextField(
+              controller: _teacherController,
+              textCapitalization: TextCapitalization.words,
+              onSubmitted: (_) => _create(),
+              decoration: InputDecoration(
+                hintText: _isLab
+                    ? 'Lab teacher (optional)'
+                    : 'Teacher (optional)',
+                prefixIcon: const Icon(Icons.person_outline_rounded),
+              ),
             ),
-          ),
-          const SizedBox(height: AppSpacing.xl),
-          Text(
-            'Color',
-            style: Theme.of(
-              context,
-            ).textTheme.titleSmall?.copyWith(color: AppColors.textSecondary),
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          Wrap(
-            spacing: AppSpacing.sm,
-            runSpacing: AppSpacing.sm,
-            children: [
-              for (var i = 0; i < AppColors.subjectColors.length; i++)
-                GestureDetector(
-                  onTap: () => setState(() => _colorIndex = i),
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: AppColors.subjectColors[i],
-                      borderRadius: BorderRadius.circular(10),
-                      border: _colorIndex == i
-                          ? Border.all(color: Colors.white, width: 2.5)
+            const SizedBox(height: AppSpacing.xl),
+            Text(
+              'Color',
+              style: Theme.of(
+                context,
+              ).textTheme.titleSmall?.copyWith(color: AppColors.textSecondary),
+            ),
+            const SizedBox(height: AppSpacing.sm),
+            Wrap(
+              spacing: AppSpacing.sm,
+              runSpacing: AppSpacing.sm,
+              children: [
+                for (var i = 0; i < AppColors.subjectColors.length; i++)
+                  GestureDetector(
+                    onTap: () => setState(() => _colorIndex = i),
+                    child: Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: AppColors.subjectColors[i],
+                        borderRadius: BorderRadius.circular(10),
+                        border: _colorIndex == i
+                            ? Border.all(color: Colors.white, width: 2.5)
+                            : null,
+                      ),
+                      child: _colorIndex == i
+                          ? const Icon(
+                              Icons.check_rounded,
+                              color: Colors.white,
+                              size: 20,
+                            )
                           : null,
                     ),
-                    child: _colorIndex == i
-                        ? const Icon(
-                            Icons.check_rounded,
-                            color: Colors.white,
-                            size: 20,
-                          )
-                        : null,
                   ),
-                ),
-            ],
-          ),
-          const SizedBox(height: AppSpacing.xxl),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              onPressed: _isSaving ? null : _create,
-              child: Text(_isEditing ? 'Save changes' : 'Create subject'),
+              ],
             ),
-          ),
-        ],
+            const SizedBox(height: AppSpacing.xxl),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: _isSaving ? null : _create,
+                child: Text(_isEditing ? 'Save changes' : 'Create subject'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

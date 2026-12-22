@@ -1,43 +1,62 @@
-// ignore_for_file: prefer_initializing_formals
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 
 import '../local/recording_dao.dart';
+import '../local/recording_database.dart';
+import 'audio_files.dart';
 
-/// Finishes recordings that were interrupted — the app was killed, crashed or
-/// the phone died mid-lecture — so they don't sit at "Uploading audio"
-/// forever.
+/// Finishes recordings that were cut off: the app was ended, crashed, or the
+/// phone died mid-lecture. Run at launch, before anything can record.
 ///
-/// Every chunk that finished recording was already saved. The chunk being written when the app died is an unfinalized .m4a
-/// that can't be decoded (and would fail to play), so it is discarded. What's left is completed like a normal stop.
+/// Sound is on the phone within about a second of being spoken, so there is
+/// nearly always something to finish: the parts already done, and the one
+/// that was being recorded, which is made into a part here.
+///
+/// It also finds audio the list of lectures does not know about, which
+/// happens when the phone could not write the lecture down, and puts it in
+/// the list rather than leave it taking space where nobody can see it.
 class RecordingRecoveryService {
-  final RecordingDao _dao;
-  final Future<Directory> Function(String recordingId) _recordingDir;
-
   RecordingRecoveryService({
     required RecordingDao dao,
-    Future<Directory> Function(String recordingId)? recordingDir,
+    AudioFiles files = const AudioFiles(),
+    Future<Directory> Function()? recordingsRoot,
   }) : _dao = dao,
-       _recordingDir = recordingDir ?? _defaultRecordingDir;
+       _files = files,
+       _root = recordingsRoot ?? _defaultRoot;
 
-  // Where AudioRecorderService writes a recording's chunks
-  static Future<Directory> _defaultRecordingDir(String recordingId) async {
-    final docsDir = await getApplicationDocumentsDirectory();
-    return Directory('${docsDir.path}/recordings/$recordingId');
+  final RecordingDao _dao;
+  final AudioFiles _files;
+  final Future<Directory> Function() _root;
+
+  /// Where a deleted lecture's folder waits to be removed. Moving it there is
+  /// one step that either happens or does not, so a lecture is never left
+  /// half deleted, and nothing in here is ever found again as a lecture.
+  static const trash = '.trash';
+
+  static Future<Directory> _defaultRoot() async {
+    final docs = await getApplicationDocumentsDirectory();
+    return Directory(p.join(docs.path, 'recordings'));
   }
 
-  /// Call at launch, before any new recording can start.
-  Future<List<RecoveredRecording>> recoverInterrupted() async {
-    final recovered = <RecoveredRecording>[];
-    final interrupted = await _dao.listRecordings(status: 'recording');
+  /// Finish what was cut off. [activeId] is a recording under way right now,
+  /// which is left alone.
+  Future<List<RecoveredRecording>> recoverInterrupted({
+    String? activeId,
+  }) async {
+    final root = await _root();
+    await _emptyTrash(root);
 
-    for (final row in interrupted) {
+    final recovered = <RecoveredRecording>[];
+    for (final row in await _dao.listRecordings(status: 'recording')) {
       final id = row['id'] as String;
+      if (id == activeId) continue;
       try {
         final result = await _recover(
+          root,
           id,
           row['title'] as String? ?? 'Recording',
         );
@@ -46,79 +65,249 @@ class RecordingRecoveryService {
         debugPrint('RecordingRecovery: failed to recover $id: $e');
       }
     }
+
+    try {
+      recovered.addAll(await _adoptStrays(root, activeId: activeId));
+    } catch (e) {
+      debugPrint('RecordingRecovery: could not look for stray audio: $e');
+    }
     return recovered;
   }
 
-  Future<RecoveredRecording?> _recover(String id, String title) async {
-    final saved = await _savedChunks(id);
-    final dir = await _recordingDir(id);
+  Future<RecoveredRecording?> _recover(
+    Directory root,
+    String id,
+    String title,
+  ) async {
+    final dir = Directory(p.join(root.path, id));
+    final parts = await _finishParts(id, dir);
+    final photos = await _dao.getPhotos(id);
 
-    if (saved.isEmpty) {
-      // Died before the first chunk finished: nothing usable to process.
-      debugPrint('RecordingRecovery: $id has no finished audio, discarding');
+    if (parts.isEmpty && photos.isEmpty) {
+      if (await _holdsAnything(dir)) {
+        // Something is still in there that could not be made sense of. It is
+        // left, and so is the lecture, rather than guess.
+        debugPrint(
+          'RecordingRecovery: $id kept, it holds files not understood',
+        );
+        return null;
+      }
+      // Ended before a second was recorded: there is nothing to finish.
+      debugPrint('RecordingRecovery: $id holds no sound, removing it');
       await _dao.deleteRecording(id);
-      if (await dir.exists()) await dir.delete(recursive: true);
+      await _removeIfEmpty(dir);
       return null;
     }
 
-    final lostEnd = await _deleteUnsavedChunkFiles(dir, keep: saved.values);
-
-    final totalDurationMs = saved.values.fold<int>(
-      0,
-      (sum, c) => sum + c.durationMs,
-    );
+    final total = parts.fold(Duration.zero, (sum, part) => sum + part);
     await _dao.updateRecording(
       id: id,
       status: 'completed',
-      totalDurationMs: totalDurationMs,
+      totalDurationMs: total.inMilliseconds,
     );
-
     debugPrint(
       'RecordingRecovery: recovered $id '
-      '(${saved.length} chunk(s), ${totalDurationMs ~/ 1000}s)',
+      '(${parts.length} part(s), ${total.inSeconds}s)',
     );
-    return RecoveredRecording(
-      recordingId: id,
-      title: title,
-      duration: Duration(milliseconds: totalDurationMs),
-      lostEnd: lostEnd,
-    );
+    return RecoveredRecording(recordingId: id, title: title, duration: total);
   }
 
-  /// Finished chunks by sequence number, as recorded in the database.
-  Future<Map<int, _SavedChunk>> _savedChunks(String recordingId) async {
-    final chunks = <int, _SavedChunk>{};
-    for (final row in await _dao.getChunks(recordingId)) {
-      chunks[row['sequence_number'] as int] = _SavedChunk(
-        row['file_path'] as String,
-        row['duration_ms'] as int? ?? 0,
-      );
+  /// Make every part in [dir] one that plays, and write each down.
+  /// Returns how long each lasts.
+  Future<List<Duration>> _finishParts(String id, Directory dir) async {
+    final listed = <int, Map<String, dynamic>>{
+      for (final row in await _dao.getChunks(id))
+        row['sequence_number'] as int: row,
+    };
+    final lengths = <Duration>[];
+    if (!await dir.exists()) {
+      for (final row in listed.values) {
+        lengths.add(Duration(milliseconds: row['duration_ms'] as int? ?? 0));
+      }
+      return lengths;
     }
-    return chunks;
+
+    final byIndex = <int, List<File>>{};
+    for (final file in (await dir.list().toList()).whereType<File>()) {
+      if (file.path.endsWith('.m4a.part')) {
+        // A copy that was being made when the app was ended. The part it
+        // was made from is still there.
+        await _delete(file);
+        continue;
+      }
+      final index = AudioFiles.indexOf(file.path);
+      if (index != null) byIndex.putIfAbsent(index, () => []).add(file);
+    }
+
+    for (final index in {...listed.keys, ...byIndex.keys}.toList()..sort()) {
+      final files = byIndex[index] ?? const <File>[];
+      final raw = files.where((f) => AudioFiles.isRaw(f.path)).firstOrNull;
+      final done = files.where((f) => !AudioFiles.isRaw(f.path)).firstOrNull;
+      final row = listed[index];
+
+      SavedPart? part;
+      if (raw != null) {
+        if (done != null) {
+          // Ended between the copy being made and the original removed. The
+          // copy was checked before it got its name, but is checked again.
+          final length = await _lengthOrNull(done);
+          if (length != null && length > Duration.zero) {
+            part = SavedPart(
+              index: index,
+              path: done.path,
+              length: length,
+              bytes: await done.length(),
+            );
+            await _delete(raw);
+          } else {
+            await _delete(done);
+          }
+        }
+        part ??= await _files.finish(raw, index: index);
+        if (part == null) await _delete(raw); // Held no sound at all.
+      } else if (done != null) {
+        if (row != null && _samePath(row['file_path'], done.path)) {
+          lengths.add(Duration(milliseconds: row['duration_ms'] as int? ?? 0));
+          continue;
+        }
+        final length = await _lengthOrNull(done);
+        if (length == null) {
+          // The phone could not say. Kept and listed all the same, so it can
+          // be played, shared or deleted like any other part; the player
+          // works out how long it is.
+          part = SavedPart(
+            index: index,
+            path: done.path,
+            length: Duration(milliseconds: row?['duration_ms'] as int? ?? 0),
+            bytes: await done.length(),
+          );
+        } else if (length == Duration.zero) {
+          // An .m4a that was never finished, from before Lecto saved as it
+          // recorded: no app can play it.
+          await _delete(done);
+          continue;
+        } else {
+          part = SavedPart(
+            index: index,
+            path: done.path,
+            length: length,
+            bytes: await done.length(),
+          );
+        }
+      } else if (row != null) {
+        // Listed, but its file is gone.
+        lengths.add(Duration(milliseconds: row['duration_ms'] as int? ?? 0));
+        continue;
+      }
+
+      if (part == null) continue;
+      if (row == null ||
+          !_samePath(row['file_path'], part.path) ||
+          row['duration_ms'] != part.length.inMilliseconds) {
+        await _dao.insertChunk(
+          id: const Uuid().v4(),
+          recordingId: id,
+          sequenceNumber: index,
+          filePath: part.path,
+          durationMs: part.length.inMilliseconds,
+          sizeBytes: part.bytes,
+        );
+      }
+      lengths.add(part.length);
+    }
+    return lengths;
   }
 
-  /// Remove chunk files in the recording's folder that were never finished.
-  /// Returns whether any unfinished audio was discarded.
-  Future<bool> _deleteUnsavedChunkFiles(
-    Directory dir, {
-    required Iterable<_SavedChunk> keep,
-  }) async {
-    if (!await dir.exists()) return false;
-    final keepPaths = keep.map((c) => p.canonicalize(c.path)).toSet();
+  /// How long [file] plays for: zero when it cannot be played, null when the
+  /// phone could not say.
+  Future<Duration?> _lengthOrNull(File file) async {
+    try {
+      return await _files.lengthOf(file) ?? Duration.zero;
+    } catch (e) {
+      debugPrint('RecordingRecovery: could not measure ${file.path}: $e');
+      return null;
+    }
+  }
 
-    var discarded = false;
-    await for (final entity in dir.list()) {
-      if (entity is File &&
-          entity.path.endsWith('.m4a') &&
-          !keepPaths.contains(p.canonicalize(entity.path))) {
-        debugPrint(
-          'RecordingRecovery: discarding unfinished chunk ${entity.path}',
+  /// Folders of audio that no lecture in the list is for.
+  Future<List<RecoveredRecording>> _adoptStrays(
+    Directory root, {
+    String? activeId,
+  }) async {
+    if (!await root.exists()) return const [];
+    final known = {
+      for (final row in await _dao.listRecordings()) row['id'] as String,
+    };
+
+    final adopted = <RecoveredRecording>[];
+    for (final dir in (await root.list().toList()).whereType<Directory>()) {
+      final id = p.basename(dir.path);
+      if (id == trash || id == activeId || known.contains(id)) continue;
+
+      final files = await dir.list(recursive: true).toList();
+      final audio = files.whereType<File>().where(
+        (f) => AudioFiles.indexOf(f.path) != null,
+      );
+      if (audio.isEmpty) {
+        await _removeIfEmpty(dir);
+        continue;
+      }
+
+      final when = (await dir.stat()).modified;
+      final title = 'Recovered recording · ${when.day}/${when.month}';
+      try {
+        await _dao.insertRecording(
+          id: id,
+          subjectId: RecordingDatabase.unsortedSubjectId,
+          title: title,
         );
-        await entity.delete();
-        discarded = true;
+        final result = await _recover(root, id, title);
+        if (result != null) adopted.add(result);
+      } catch (e) {
+        debugPrint('RecordingRecovery: could not adopt $id: $e');
       }
     }
-    return discarded;
+    return adopted;
+  }
+
+  /// Remove what was deleted, if it did not finish going last time.
+  Future<void> _emptyTrash(Directory root) async {
+    final bin = Directory(p.join(root.path, trash));
+    try {
+      if (await bin.exists()) await bin.delete(recursive: true);
+    } catch (e) {
+      debugPrint('RecordingRecovery: could not empty the bin: $e');
+    }
+  }
+
+  /// Only ever removes a folder with nothing in it worth keeping.
+  static Future<void> _removeIfEmpty(Directory dir) async {
+    try {
+      if (await _holdsAnything(dir)) return;
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (e) {
+      debugPrint('RecordingRecovery: could not tidy ${dir.path}: $e');
+    }
+  }
+
+  static Future<bool> _holdsAnything(Directory dir) async {
+    if (!await dir.exists()) return false;
+    for (final file
+        in (await dir.list(recursive: true).toList()).whereType<File>()) {
+      if (await file.length() > 0) return true;
+    }
+    return false;
+  }
+
+  static bool _samePath(Object? listed, String path) =>
+      listed is String && p.equals(listed, path);
+
+  static Future<void> _delete(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (e) {
+      debugPrint('RecordingRecovery: could not delete ${file.path}: $e');
+    }
   }
 }
 
@@ -127,20 +316,9 @@ class RecoveredRecording {
   final String title;
   final Duration duration;
 
-  /// Audio recorded after the last finished chunk couldn't be kept.
-  final bool lostEnd;
-
   const RecoveredRecording({
     required this.recordingId,
     required this.title,
     required this.duration,
-    required this.lostEnd,
   });
-}
-
-class _SavedChunk {
-  final String path;
-  final int durationMs;
-
-  const _SavedChunk(this.path, this.durationMs);
 }

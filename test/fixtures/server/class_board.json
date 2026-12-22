@@ -1,0 +1,111 @@
+{
+  "ok": true,
+  "now": "2026-12-22T14:39:24.672093+00:00",
+  "class": {
+    "name": "BCS-6A",
+    "department": "CS",
+    "university": "Test Uni"
+  },
+  "older": 0,
+  "posts": [
+    {
+      "at": "2026-12-22T14:39:23.534539+00:00",
+      "id": "331470ee-f199-430e-b8f3-efb9a18222a5",
+      "due": null,
+      "body": null,
+      "kind": "cancelled",
+      "title": "No class tomorrow",
+      "author": "Kamran CR",
+      "edited_at": null,
+      "subject_id": "3e96cde8-608f-4795-b9e2-5ce7b18427dd"
+    },
+    {
+      "at": "2026-12-22T14:39:23.534539+00:00",
+      "id": "c1638855-f012-4f27-a058-6e9752dbabbd",
+      "due": "2026-12-25T14:39:23.534539+00:00",
+      "body": null,
+      "kind": "quiz",
+      "title": "Quiz 2, chapters 4 and 5",
+      "author": "Kamran CR",
+      "edited_at": "2026-12-22T14:39:23.536334+00:00",
+      "subject_id": "78b4da97-1a4b-4796-a8e2-29d093285453"
+    },
+    {
+      "at": "2026-12-22T14:39:23.531312+00:00",
+      "id": "ed739bfa-b21b-4184-8672-7f4732674716",
+      "due": "2026-12-29T12:00:00+00:00",
+      "body": "Chapter 5 questions",
+      "kind": "assignment",
+      "title": "Assignment 3",
+      "author": "Kamran CR",
+      "edited_at": null,
+      "subject_id": "3e96cde8-608f-4795-b9e2-5ce7b18427dd"
+    }
+  ],
+  "lectures": [
+    {
+      "at": "2026-12-22T14:39:11.388956+00:00",
+      "id": "d9298624-921f-4332-8cd6-ff57c5b6208a",
+      "date": "2026-12-22",
+      "notes": "## Summary\nPackets, corrected.",
+      "title": "Routing",
+      "author": "Sara Recorder",
+      "thanks": 0,
+      "minutes": 75,
+      "subject_id": "3e96cde8-608f-4795-b9e2-5ce7b18427dd"
+    }
+  ],
+  "subjects": [
+    {
+      "id": "78b4da97-1a4b-4796-a8e2-29d093285453",
+      "name": "Compilers",
+      "color": "#f16743",
+      "times": [
+        {
+          "end": 750,
+          "room": "B-2",
+          "start": 660,
+          "weekday": 3
+        }
+      ],
+      "is_lab": false,
+      "teacher": null,
+      "ended_as": null,
+      "ended_at": null
+    },
+    {
+      "id": "758d977d-b953-4439-a7ce-e9a56fae2307",
+      "name": "Compilers Lab",
+      "color": "#f16743",
+      "times": [
+        {
+          "end": 990,
+          "room": "Lab 3",
+          "start": 810,
+          "weekday": 4
+        }
+      ],
+      "is_lab": true,
+      "teacher": null,
+      "ended_as": null,
+      "ended_at": null
+    },
+    {
+      "id": "3e96cde8-608f-4795-b9e2-5ce7b18427dd",
+      "name": "Computer Networks",
+      "color": "#2e78e6",
+      "times": [
+        {
+          "end": 600,
+          "room": "A-1",
+          "start": 510,
+          "weekday": 1
+        }
+      ],
+      "is_lab": false,
+      "teacher": "Dr. Net",
+      "ended_as": null,
+      "ended_at": null
+    }
+  ]
+}

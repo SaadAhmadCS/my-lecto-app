@@ -32,7 +32,7 @@ void main() {
             await file.create(recursive: true);
             await file.writeAsString('merged');
           }
-          return output;
+          return {'skipped': 0};
         });
   }
 
@@ -93,6 +93,20 @@ void main() {
 
     expect(merged?.path, only.path);
     expect(calls, isEmpty);
+  });
+
+  test('a single part still as recorded is made into an .m4a', () async {
+    // Not every AI app takes plain AAC; every one takes .m4a.
+    handleMerge();
+    final only = await writeChunk('chunk_000.aac');
+
+    final merged = await AudioMergeService.mergeForSharing(
+      recordingId: 'rec-1',
+      chunkPaths: [only.path],
+    );
+
+    expect(merged?.path, endsWith('.m4a'));
+    expect(calls.single.arguments['inputs'], [only.path]);
   });
 
   test('several chunks are merged in order', () async {

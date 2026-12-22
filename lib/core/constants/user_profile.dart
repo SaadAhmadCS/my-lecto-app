@@ -25,10 +25,6 @@ class UserProfile {
 
   /// First letter, for the avatar. Falls back to the app's own initial.
   static String initial(String name) =>
-      name.isEmpty ? 'L' : name.characters.first.toUpperCase();
-}
-
-/// `characters` without the package: good enough for a single initial.
-extension _FirstCharacter on String {
-  Iterable<String> get characters => split('');
+      // By rune, not by code unit: half an emoji is not a character.
+      name.isEmpty ? 'L' : String.fromCharCode(name.runes.first).toUpperCase();
 }

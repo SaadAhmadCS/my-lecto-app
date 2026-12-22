@@ -38,6 +38,24 @@ class LecturePart {
       '${AiShareService.formatClock(end)}';
 }
 
+/// What came of handing a recording to an AI app.
+enum AiShareResult {
+  /// An app was picked and has all of it.
+  sent,
+
+  /// An app was picked, but not all of the audio fitted. The end of the
+  /// lecture is missing, and the notes would be too, without a word about it.
+  sentInPart,
+
+  /// They closed the share sheet without choosing anything.
+  cancelled,
+
+  /// There is no audio on this phone to send.
+  noAudio;
+
+  bool get wentOut => this == sent || this == sentInPart;
+}
+
 /// Shares a recording's audio into whichever AI app the student uses.
 ///
 /// Android drops `EXTRA_TEXT` when a file is attached in most receiving apps,
@@ -369,14 +387,18 @@ class AiShareService {
     return file;
   }
 
+  /// A part still in the form it was recorded in is plain AAC, not MP4.
+  static String _audioType(String path) =>
+      path.endsWith('.aac') ? 'audio/aac' : 'audio/mp4';
+
   /// Open the system share sheet with the audio and the prompt.
   ///
   /// [audioPaths] should be in playback order. They are merged into a single
   /// file first, so a lecture always arrives as one attachment however long it
   /// ran — receiving apps cap the number of files and drop the rest silently.
   /// If merging is unavailable the chunks are shared individually, trimmed to
-  /// [maxAudioFilesPerShare]. Returns false when nothing could be shared.
-  static Future<bool> shareToAiApp({
+  /// [maxAudioFilesPerShare], and the result says that some were left out.
+  static Future<AiShareResult> shareToAiApp({
     required String recordingId,
     required List<String> audioPaths,
     required String prompt,
@@ -388,20 +410,23 @@ class AiShareService {
     );
 
     final audio = <XFile>[];
+    var leftOut = false;
     if (merged != null) {
-      audio.add(XFile(merged.path, mimeType: 'audio/mp4'));
+      audio.add(XFile(merged.path, mimeType: _audioType(merged.path)));
     } else {
       // Fallback: the receiving app will keep only the first few.
-      for (final path in audioPaths.take(maxAudioFilesPerShare)) {
-        if (await File(path).exists()) {
-          audio.add(XFile(path, mimeType: 'audio/mp4'));
-        } else {
+      for (final path in audioPaths) {
+        if (!await File(path).exists()) {
           debugPrint('AiShareService: missing audio chunk $path');
+        } else if (audio.length == maxAudioFilesPerShare) {
+          leftOut = true;
+        } else {
+          audio.add(XFile(path, mimeType: _audioType(path)));
         }
       }
     }
 
-    if (audio.isEmpty) return false;
+    if (audio.isEmpty) return AiShareResult.noAudio;
 
     // The prompt goes FIRST. When an app trims to its file limit it keeps the
     // earliest, so putting the prompt last meant the instructions were the
@@ -412,7 +437,7 @@ class AiShareService {
       ...audio,
     ];
 
-    await SharePlus.instance.share(
+    final result = await SharePlus.instance.share(
       ShareParams(
         files: existing,
         // Some apps surface this as the chat's first message; harmless when
@@ -421,7 +446,11 @@ class AiShareService {
         subject: subjectLabel ?? 'Lecture recording',
       ),
     );
-    return true;
+    // A phone that cannot say what happened is taken to have sent it.
+    if (result.status == ShareResultStatus.dismissed) {
+      return AiShareResult.cancelled;
+    }
+    return leftOut ? AiShareResult.sentInPart : AiShareResult.sent;
   }
 
   /// How long the lecture notes should run, so a two-hour lecture is not

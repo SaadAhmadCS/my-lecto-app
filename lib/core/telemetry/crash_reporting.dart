@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 
 import '../config/app_config.dart';
+import '../config/app_version.dart';
 import 'data_consent.dart';
 import 'telemetry.dart';
 
@@ -36,6 +37,9 @@ class CrashReporting {
     }
 
     try {
+      // Which build a crash came from. It said 1.0.0 for every build, so a
+      // crash fixed months ago looked exactly like a new one.
+      await AppVersion.load();
       await SentryFlutter.init((options) {
         options.dsn = AppConfig.sentryDsn;
         // Silent in the field, talkative while developing — otherwise the
@@ -43,7 +47,7 @@ class CrashReporting {
         // and look at the dashboard and guess.
         options.debug = kDebugMode;
         options.environment = AppConfig.environment;
-        options.release = 'lecto@1.0.0';
+        options.release = AppVersion.release;
 
         // Never attach the IP address, the device name or anything else
         // Sentry considers "default" personal information.

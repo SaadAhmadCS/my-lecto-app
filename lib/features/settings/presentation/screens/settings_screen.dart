@@ -30,6 +30,7 @@ import '../../../../core/telemetry/crash_reporting.dart';
 import '../../../../core/telemetry/data_consent.dart';
 import '../../../../core/update/update_checker.dart';
 import '../../../class_space/data/class_models.dart';
+import '../../../class_space/data/class_offers.dart';
 import '../../../class_space/data/class_server.dart';
 import '../../../class_space/data/enrolment_store.dart';
 import '../../../../core/update/update_prompt.dart';
@@ -84,17 +85,18 @@ class SettingsScreen extends StatelessWidget {
                 _SettingsTile(
                   icon: Icons.timer_rounded,
                   color: AppColors.primary,
-                  title: 'Split every',
+                  title: 'Saved as it records',
                   subtitle:
-                      '${AppConstants.defaultChunkDurationMinutes} minutes · '
-                      'limits what a crash can cost',
+                      'If the phone dies, only the last second is lost. '
+                      'Long lectures are kept in '
+                      '${AppConstants.defaultChunkDurationMinutes}-minute parts',
                 ),
                 _SettingsTile(
                   icon: Icons.graphic_eq_rounded,
                   color: AppColors.inkSky,
                   title: 'Audio quality',
                   subtitle:
-                      'Voice · HE-AAC '
+                      'Voice · AAC '
                       '${AppConstants.audioBitRate ~/ 1000}kbps mono, about '
                       '${(AppConstants.audioBitRate / 8 * 3600 / 1000000).round()}MB an hour',
                 ),
@@ -477,16 +479,6 @@ class _TranscriptionLanguageTileState
   }
 }
 
-/// Frees the merged copies made when sharing a lecture.
-///
-/// Merging a long lecture writes a second copy of its audio, so this can grow
-/// to a real size. The copies are rebuilt on the next share, so clearing them
-/// costs nothing but a moment.
-/// The way in to the WhatsApp class groups.
-///
-/// It reports how many flagged messages are waiting, because that is the only
-/// number on this screen that ever asks the student to do something.
-
 /// Joining a class, and what this phone is already in.
 class _JoinClassTile extends StatefulWidget {
   const _JoinClassTile();
@@ -521,13 +513,21 @@ class _JoinClassTileState extends State<_JoinClassTile> {
     if (_mine.isEmpty) {
       return 'Your timetable, deadlines and lecture notes, shared';
     }
+    final offered = ClassOffers.showing.length;
+    if (offered > 0) {
+      return '$offered new ${offered == 1 ? 'subject' : 'subjects'} to pick';
+    }
     final waiting = _mine.where((s) => s.isWaiting).length;
-    final inList = _mine.where((s) => s.isApproved).length;
+    // This semester's. Last semester's are filed away, and counting them
+    // would say "20 subjects" to somebody taking six.
+    final running = _mine.where((s) => s.isApproved && !s.isEnded);
+    final inList = running.length;
     if (inList == 0) {
+      if (waiting == 0) return 'A new semester · pick your subjects';
       return '$waiting ${waiting == 1 ? 'subject' : 'subjects'} waiting for '
           'your CR';
     }
-    final where = _mine.map((s) => s.className).toSet();
+    final where = running.map((s) => s.className).toSet();
     final name = where.length == 1 ? where.first : '${where.length} classes';
     return waiting == 0
         ? '$inList ${inList == 1 ? 'subject' : 'subjects'} in $name'
@@ -578,7 +578,9 @@ class _BecomeCrTileState extends State<_BecomeCrTile> {
     // forever.
     if (!await ClassServer.hasIdentity()) return;
     final status = await ClassServer.crStatus();
-    if (mounted) setState(() => _status = _lastStatus.remember(status));
+    // No answer is not "never asked". Whatever this said before still holds.
+    if (status == null || !mounted) return;
+    setState(() => _status = _lastStatus.remember(status));
   }
 
   @override
@@ -1013,7 +1015,7 @@ class _PrivateByDesignTile extends StatelessWidget {
     color: AppColors.inkMint,
     title: 'Private by design',
     subtitle: AppConfig.canSend
-        ? 'No password, no email. Your lectures and notes never leave this phone'
+        ? 'No password, no email. Your recordings stay on this phone'
         : 'No account, no internet permission, nothing leaves this phone',
   );
 }

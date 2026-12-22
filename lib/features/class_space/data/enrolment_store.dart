@@ -19,6 +19,12 @@ class EnrolmentStore {
 
   static const _key = 'classEnrolments';
 
+  /// Who the server said this phone was when the list was written.
+  static const _ownerKey = 'classOwner';
+
+  /// See [heldOver].
+  static const _heldKey = 'classHeldOver';
+
   static List<EnrolledSubject> _cached = const [];
 
   /// Read at launch, before the first frame, so Home is drawn right the first
@@ -63,8 +69,13 @@ class EnrolmentStore {
     }
   }
 
-  static Future<void> write(List<EnrolledSubject> subjects) async {
+  /// Remember [subjects]. [owner] is who the server says this phone is.
+  static Future<void> write(
+    List<EnrolledSubject> subjects, {
+    String? owner,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
+    if (owner != null) await _settleOwner(prefs, owner, subjects);
     await prefs.setString(
       _key,
       jsonEncode([for (final s in subjects) s.toJson()]),
@@ -72,9 +83,63 @@ class EnrolmentStore {
     _cached = subjects;
   }
 
+  /// Subjects this phone was let into as somebody the server has forgotten.
+  ///
+  /// When a phone loses its place and the student types the code again, the
+  /// server meets a stranger who is in nothing yet. Taking that at its word
+  /// would clear their timetable for as long as it takes the CR to notice, so
+  /// what they had stays until they are let in again or leave it themselves.
+  static Future<Set<String>> heldOver() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_heldKey) ?? const []).toSet();
+  }
+
+  static Future<void> _settleOwner(
+    SharedPreferences prefs,
+    String owner,
+    List<EnrolledSubject> fresh,
+  ) async {
+    final was = prefs.getString(_ownerKey);
+    final held = (prefs.getStringList(_heldKey) ?? const <String>[]).toSet();
+    if (was != null && was != owner) {
+      // What was approved, not what was asked for: read from the phone in
+      // case nothing has loaded it yet.
+      if (_cached.isEmpty) await read();
+      held.addAll([for (final s in approved) s.subjectId]);
+    }
+    held.removeAll([
+      for (final s in fresh)
+        if (s.isApproved) s.subjectId,
+    ]);
+    // Their CR has let them back in. Whatever they did not ask for again is
+    // something they no longer take.
+    if (fresh.any((s) => s.isApproved)) {
+      held.retainAll([for (final s in fresh) s.subjectId]);
+    }
+
+    if (held.isEmpty) {
+      await prefs.remove(_heldKey);
+    } else {
+      await prefs.setStringList(_heldKey, held.toList());
+    }
+    if (was != owner) await prefs.setString(_ownerKey, owner);
+  }
+
+  /// Take one subject out, because they left it.
+  static Future<void> forget(String subjectId) async {
+    await write(_cached.where((s) => s.subjectId != subjectId).toList());
+    final prefs = await SharedPreferences.getInstance();
+    final held = prefs.getStringList(_heldKey);
+    if (held != null && held.remove(subjectId)) {
+      await prefs.setStringList(_heldKey, held);
+    }
+  }
+
   static Future<void> clear() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_key);
+    for (final key in [_key, _ownerKey, _heldKey]) {
+      await prefs.remove(key);
+    }
     _cached = const [];
   }
 }

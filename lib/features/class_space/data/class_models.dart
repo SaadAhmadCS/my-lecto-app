@@ -22,6 +22,32 @@ enum EnrolmentStatus {
   String get wire => this == approved ? 'approved' : 'pending';
 }
 
+/// The days as a timetable writes them. 1 is Monday, matching DateTime.
+const weekdayNames = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+/// "8:30am", "12pm". The end of the last hour of the day is midnight, which
+/// used to be printed as a second noon.
+String clockTime(int minutes) {
+  final h = (minutes ~/ 60) % 24;
+  final m = minutes % 60;
+  final hour = h % 12 == 0 ? 12 : h % 12;
+  final suffix = h < 12 ? 'am' : 'pm';
+  return m == 0
+      ? '$hour$suffix'
+      : '$hour:${m.toString().padLeft(2, '0')}$suffix';
+}
+
+/// "3 hours ago", in the largest unit that is true.
+String agoFrom(DateTime then, {DateTime? now}) {
+  final gap = (now ?? DateTime.now()).difference(then);
+  if (gap.inMinutes < 1) return 'just now';
+  if (gap.inMinutes < 60) return '${gap.inMinutes} min ago';
+  if (gap.inHours < 24) {
+    return gap.inHours == 1 ? '1 hour ago' : '${gap.inHours} hours ago';
+  }
+  return gap.inDays == 1 ? '1 day ago' : '${gap.inDays} days ago';
+}
+
 /// Where a CR says the class is going to be.
 class ClassSlot {
   const ClassSlot({
@@ -36,6 +62,12 @@ class ClassSlot {
   final int startMinute;
   final int endMinute;
   final String? room;
+
+  /// Whether somebody would have to be in two rooms at once.
+  bool clashesWith(ClassSlot other) =>
+      weekday == other.weekday &&
+      startMinute < other.endMinute &&
+      other.startMinute < endMinute;
 
   static ClassSlot? fromJson(Map<String, dynamic> json) {
     final weekday = (json['weekday'] as num?)?.toInt();
@@ -77,6 +109,8 @@ class EnrolledSubject {
     this.isRecorder = false,
     this.isCr = false,
     this.slots = const [],
+    this.endedAs,
+    this.endedAt,
   });
 
   final String subjectId;
@@ -96,8 +130,15 @@ class EnrolledSubject {
 
   final List<ClassSlot> slots;
 
+  /// What the class was called when this subject ended, like "BCS-6A". Null
+  /// while it is still running. An ended subject keeps its lectures and
+  /// announcements; it has no timetable, and the phone files it away.
+  final String? endedAs;
+  final DateTime? endedAt;
+
   bool get isApproved => status == EnrolmentStatus.approved;
   bool get isWaiting => status == EnrolmentStatus.waiting;
+  bool get isEnded => endedAs != null;
 
   static EnrolledSubject? fromJson(Map<String, dynamic> json) {
     final id = json['subject_id'] as String?;
@@ -107,6 +148,7 @@ class EnrolledSubject {
       return null;
     }
     final teacher = (json['teacher'] as String?)?.trim();
+    final endedAs = (json['ended_as'] as String?)?.trim();
     return EnrolledSubject(
       subjectId: id,
       name: name,
@@ -122,6 +164,10 @@ class EnrolledSubject {
         for (final raw in (json['slots'] as List? ?? const []))
           ?ClassSlot.fromJson((raw as Map).cast<String, dynamic>()),
       ],
+      endedAs: endedAs == null || endedAs.isEmpty ? null : endedAs,
+      endedAt: endedAs == null || endedAs.isEmpty
+          ? null
+          : DateTime.tryParse(json['ended_at'] as String? ?? '')?.toLocal(),
     );
   }
 
@@ -137,7 +183,88 @@ class EnrolledSubject {
     'is_recorder': isRecorder,
     'is_cr': isCr,
     'slots': [for (final s in slots) s.toJson()],
+    if (endedAs != null) 'ended_as': endedAs,
+    if (endedAt != null) 'ended_at': endedAt!.toUtc().toIso8601String(),
   };
+}
+
+/// A subject of a class somebody is already in, that they have not joined.
+///
+/// How a new semester reaches a class: the CR adds its subjects, and every
+/// phone in the class offers them. Picking one lets them straight in.
+class ClassOffer {
+  const ClassOffer({
+    required this.subjectId,
+    required this.name,
+    required this.classId,
+    required this.className,
+    this.teacher,
+    this.color = '#6366F1',
+    this.isLab = false,
+  });
+
+  final String subjectId;
+  final String name;
+  final String classId;
+  final String className;
+  final String? teacher;
+  final String color;
+  final bool isLab;
+
+  static ClassOffer? fromJson(Map<String, dynamic> json) {
+    final id = json['subject_id'] as String?;
+    final name = (json['subject'] as String?)?.trim();
+    final classId = json['class_id'] as String?;
+    if (id == null || classId == null || name == null || name.isEmpty) {
+      return null;
+    }
+    final teacher = (json['teacher'] as String?)?.trim();
+    return ClassOffer(
+      subjectId: id,
+      name: name,
+      classId: classId,
+      className: (json['class_name'] as String?)?.trim() ?? 'Your class',
+      teacher: teacher == null || teacher.isEmpty ? null : teacher,
+      color: (json['color'] as String?) ?? '#6366F1',
+      isLab: json['is_lab'] as bool? ?? false,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'subject_id': subjectId,
+    'subject': name,
+    'class_id': classId,
+    'class_name': className,
+    if (teacher != null) 'teacher': teacher,
+    'color': color,
+    'is_lab': isLab,
+  };
+}
+
+/// What the class will probably be called next semester: "BCS-6A" becomes
+/// "BCS-7A", "BSCS 6th A" becomes "BSCS 7th A". Only a guess for the CR to
+/// correct, so a name with no number in it is handed back as it is.
+String nextClassName(String name) {
+  final match = RegExp(
+    r'(\d+)(st|nd|rd|th)?',
+    caseSensitive: false,
+  ).allMatches(name).lastOrNull;
+  if (match == null) return name;
+  final next = int.parse(match.group(1)!) + 1;
+  var suffix = match.group(2);
+  if (suffix != null) {
+    final ordinal = switch (next % 100) {
+      11 || 12 || 13 => 'th',
+      _ => switch (next % 10) {
+        1 => 'st',
+        2 => 'nd',
+        3 => 'rd',
+        _ => 'th',
+      },
+    };
+    suffix = suffix == suffix.toUpperCase() ? ordinal.toUpperCase() : ordinal;
+  }
+  return name.replaceRange(match.start, match.end, '$next${suffix ?? ''}');
 }
 
 /// One subject on offer, as somebody deciding what they take sees it.
@@ -186,6 +313,7 @@ class ClassPreview {
     this.university,
     this.department,
     this.subjects = const [],
+    this.member = false,
   });
 
   final String id;
@@ -193,6 +321,10 @@ class ClassPreview {
   final String? university;
   final String? department;
   final List<SubjectOffer> subjects;
+
+  /// Already in this class, from an earlier semester or another subject, so
+  /// whatever they pick lets them straight in rather than waiting for the CR.
+  final bool member;
 
   /// The subjects they have not already asked for.
   List<SubjectOffer> get onOffer =>
@@ -207,6 +339,7 @@ class ClassPreview {
       name: name,
       university: (json['university'] as String?)?.trim(),
       department: (json['department'] as String?)?.trim(),
+      member: json['member'] as bool? ?? false,
       subjects: [
         for (final raw in (json['subjects'] as List? ?? const []))
           ?SubjectOffer.fromJson((raw as Map).cast<String, dynamic>()),
@@ -260,11 +393,24 @@ class CrStatus {
   /// The section they claimed, echoed back so the waiting screen can name it.
   final String? section;
 
-  /// Whether they have already made their class. One verification is one
-  /// class, so a CR who has made theirs is not shown the form again.
+  /// Whether this phone runs a class already: one it made, or one another CR
+  /// or the admin gave it. Then there is a class to manage, not one to make.
   final bool hasClass;
 
   bool get mayCreate => state == CrState.verified && !hasClass;
+
+  /// The same, for a phone that turns out to run a class.
+  ///
+  /// Nobody has to have asked for it. The second CR is appointed by the first
+  /// and never filled in a form, so by their request alone they are a stranger
+  /// and the class they run is out of their reach.
+  CrStatus get running => CrStatus(
+    state: CrState.verified,
+    askedAt: askedAt,
+    decidedAt: decidedAt,
+    section: section,
+    hasClass: true,
+  );
 
   static CrStatus fromJson(Map<String, dynamic> json) => CrStatus(
     state: CrState.from(json['status'] as String?),
@@ -276,4 +422,47 @@ class CrStatus {
     section: (json['section'] as String?)?.trim(),
     hasClass: json['has_class'] as bool? ?? false,
   );
+}
+
+/// Something a CR told a subject, as the CR managing it sees it.
+class Announcement {
+  const Announcement({
+    required this.id,
+    required this.kind,
+    required this.title,
+    required this.author,
+    required this.createdAt,
+    this.body,
+    this.dueAt,
+    this.edited = false,
+  });
+
+  final String id;
+
+  /// assignment | quiz | slides | cancelled | notice
+  final String kind;
+  final String title;
+  final String? body;
+  final DateTime? dueAt;
+  final String author;
+  final DateTime createdAt;
+  final bool edited;
+
+  static Announcement? fromJson(Map<String, dynamic> json) {
+    final id = json['id'] as String?;
+    final title = (json['title'] as String?)?.trim();
+    if (id == null || title == null || title.isEmpty) return null;
+    return Announcement(
+      id: id,
+      kind: (json['kind'] as String?) ?? 'notice',
+      title: title,
+      body: (json['body'] as String?)?.trim(),
+      dueAt: DateTime.tryParse(json['due_at'] as String? ?? '')?.toLocal(),
+      author: (json['author_name'] as String?)?.trim() ?? 'a CR',
+      createdAt:
+          DateTime.tryParse(json['created_at'] as String? ?? '')?.toLocal() ??
+          DateTime.now(),
+      edited: json['edited_at'] != null,
+    );
+  }
 }

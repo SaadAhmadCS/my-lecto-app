@@ -40,6 +40,11 @@ class PermissionService {
     return (await Permission.microphone.status).isGranted;
   }
 
+  /// Whether notifications are allowed.
+  Future<bool> hasNotifications() async {
+    return (await Permission.notification.status).isGranted;
+  }
+
   /// Check if camera permission is granted.
   Future<bool> hasCamera() async {
     return (await Permission.camera.status).isGranted;

@@ -42,36 +42,45 @@ class AppUpdate {
 /// being unable to tell somebody their copy has a known bug in it is a worse
 /// outcome than the fetch.
 class UpdateChecker {
-  UpdateChecker({http.Client? client}) : _client = client ?? http.Client();
+  UpdateChecker({http.Client? client, @visibleForTesting String? manifestUrl})
+    : _client = client ?? http.Client(),
+      _url = manifestUrl ?? AppConfig.updateManifestUrl;
 
   final http.Client _client;
+  final String _url;
 
   static const _lastCheckKey = 'updateLastCheckedDay';
+  static const _lastAnswerKey = 'updateLastManifest';
   static const _dismissedKey = 'updateDismissedVersion';
 
   static const _timeout = Duration(seconds: 10);
 
   /// The newest build, or null when this one is current.
   ///
-  /// [force] skips the once-a-day throttle, for the button in Settings.
+  /// Asks the site once a day and remembers the answer for the rest of it.
+  /// Throwing the answer away used to mean that whoever opened Settings first
+  /// used up the day: the update was not offered at launch, and the row in
+  /// Settings vanished on the second visit. [force] asks again regardless,
+  /// for the button in Settings.
   Future<AppUpdate?> check({bool force = false}) async {
-    if (AppConfig.updateManifestUrl.isEmpty) return null;
+    if (_url.isEmpty) return null;
 
     try {
       final prefs = await SharedPreferences.getInstance();
       final today = _today();
-      if (!force && prefs.getString(_lastCheckKey) == today) {
-        return null;
+      String body;
+      final kept = prefs.getString(_lastAnswerKey);
+      if (!force && prefs.getString(_lastCheckKey) == today && kept != null) {
+        body = kept;
+      } else {
+        final response = await _client.get(Uri.parse(_url)).timeout(_timeout);
+        if (response.statusCode != 200) return null;
+        body = response.body;
+        await prefs.setString(_lastCheckKey, today);
+        await prefs.setString(_lastAnswerKey, body);
       }
 
-      final response = await _client
-          .get(Uri.parse(AppConfig.updateManifestUrl))
-          .timeout(_timeout);
-      if (response.statusCode != 200) return null;
-
-      await prefs.setString(_lastCheckKey, today);
-
-      final json = jsonDecode(response.body) as Map<String, dynamic>;
+      final json = jsonDecode(body) as Map<String, dynamic>;
       final update = AppUpdate(
         versionName: json['versionName'] as String? ?? '',
         versionCode: (json['versionCode'] as num?)?.toInt() ?? 0,

@@ -35,8 +35,10 @@ void main() {
           continue;
         }
         if (version.hasMatch(line) &&
-            RegExp(r'version|appVersion|buildNumber', caseSensitive: false)
-                .hasMatch(line)) {
+            RegExp(
+              r'version|appVersion|buildNumber',
+              caseSensitive: false,
+            ).hasMatch(line)) {
           offenders.add('${file.path}: ${line.trim()}');
         }
       }
@@ -45,19 +47,26 @@ void main() {
     expect(
       offenders,
       isEmpty,
-      reason: 'These would have to be edited by hand every release, and one '
+      reason:
+          'These would have to be edited by hand every release, and one '
           'day will not be:\n  ${offenders.join('\n  ')}',
     );
   });
 
   test('the version comes from the package, not from a constant', () {
     final holder = File('lib/core/config/app_version.dart');
-    expect(holder.existsSync(), isTrue,
-        reason: 'AppVersion is where the version is allowed to come from');
+    expect(
+      holder.existsSync(),
+      isTrue,
+      reason: 'AppVersion is where the version is allowed to come from',
+    );
 
     final text = holder.readAsStringSync();
-    expect(text, contains('PackageInfo.fromPlatform'),
-        reason: 'it must read what was actually installed');
+    expect(
+      text,
+      contains('PackageInfo.fromPlatform'),
+      reason: 'it must read what was actually installed',
+    );
   });
 
   test('the settings screen asks AppVersion rather than carrying its own', () {

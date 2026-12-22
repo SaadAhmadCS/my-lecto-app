@@ -7,6 +7,10 @@ import '../../../../core/routes/app_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
 import '../../../../core/theme/app_spacing.dart';
+import '../../../../core/utils/local_changes.dart';
+import '../../../class_space/data/class_models.dart';
+import '../../../class_space/data/class_offers.dart';
+import '../../../class_space/presentation/pull_class.dart';
 import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../recording/presentation/bloc/recording_bloc.dart';
@@ -18,6 +22,7 @@ import '../widgets/home_action_card.dart';
 import '../widgets/home_header.dart';
 import '../widgets/home_task_row.dart';
 import '../widgets/inbox_sheet.dart';
+import '../widgets/notice_row.dart';
 import '../widgets/upcoming_card.dart';
 
 /// The dashboard: what is due, and the four ways in.
@@ -28,7 +33,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with ReloadsOnChange {
   late final HomeDigestBuilder _builder = HomeDigestBuilder(
     dao: context.read<RecordingDao>(),
     feed: context.read<RecordingFeed>(),
@@ -39,6 +44,9 @@ class _HomeScreenState extends State<HomeScreen> {
   // _load refreshes them without a loading flash.
   HomeDigest _digest = HomeDigestBuilder.last ?? const HomeDigest();
   String _name = UserProfile.cachedName ?? '';
+
+  /// New subjects of their class to pick: a new semester, usually.
+  List<ClassOffer> _offers = ClassOffers.showing;
   bool _isLoading = HomeDigestBuilder.last == null;
 
   @override
@@ -47,14 +55,37 @@ class _HomeScreenState extends State<HomeScreen> {
     _load();
   }
 
+  @override
+  Future<void> reload() => _load();
+
+  /// Pulled down: ask the class first, then read what came.
+  Future<void> _refresh() async {
+    await pullFromClass(context);
+    if (mounted) await _load();
+  }
+
+  Future<void> _toggle(HomeTask task) async {
+    var changed = false;
+    try {
+      changed = await _builder.toggleTask(task);
+    } catch (e) {
+      debugPrint('HomeScreen: could not tick a task: $e');
+    }
+    if (!mounted) return;
+    if (!changed) sayNotTicked(context);
+    await _load();
+  }
+
   Future<void> _load() async {
     final digest = await _builder.build();
     final name = await UserProfile.name();
+    final offers = await ClassOffers.read();
 
     if (!mounted) return;
     setState(() {
       _digest = digest;
       _name = name;
+      _offers = offers;
       _isLoading = false;
     });
   }
@@ -67,7 +98,7 @@ class _HomeScreenState extends State<HomeScreen> {
         bottom: false,
         child: RefreshIndicator(
           color: AppColors.primary,
-          onRefresh: _load,
+          onRefresh: _refresh,
           child: ListView(
             padding: const EdgeInsets.fromLTRB(
               AppSpacing.lg,
@@ -84,19 +115,25 @@ class _HomeScreenState extends State<HomeScreen> {
                   needsAttention: InboxSheet.attentionCount(_digest),
                   onAvatarTap: _editName,
                   onBellTap: () =>
-                      InboxSheet.show(context, _digest).then((_) => _load()),
+                      InboxSheet.show(context, _digest, onToggle: _toggle),
                 ),
               ),
               const SizedBox(height: AppSpacing.lg),
               Appear(index: 1, child: _buildGreeting(context)),
               const SizedBox(height: AppSpacing.lg),
               Appear(index: 2, child: _buildGrid(context)),
+              if (_offers.isNotEmpty) ...[
+                const SizedBox(height: AppSpacing.base),
+                Appear(index: 3, child: _buildOffersPill(context)),
+              ],
               if (_digest.awaitingCount > 0) ...[
                 const SizedBox(height: AppSpacing.base),
                 Appear(index: 3, child: _buildAwaitingPill(context)),
               ],
-              // Shows itself only when there is a class and something in it.
-              const SizedBox(height: AppSpacing.base),
+              if (_digest.news.isNotEmpty) ...[
+                const SizedBox(height: AppSpacing.xl),
+                Appear(index: 3, child: _buildNews(context)),
+              ],
               const SizedBox(height: AppSpacing.xl),
               Appear(index: 4, child: _buildToday(context)),
               const SizedBox(height: AppSpacing.xl),
@@ -159,7 +196,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Four equal tiles, as in the design.
   Widget _buildGrid(BuildContext context) {
-    final quizzes = _digest.quizzesThisWeek;
     final tasksDue = _digest.openTaskCount;
 
     return Column(
@@ -213,9 +249,7 @@ class _HomeScreenState extends State<HomeScreen> {
             Expanded(
               child: HomeActionCard(
                 title: 'Quizzes',
-                subtitle: quizzes == 0
-                    ? 'None coming up'
-                    : '$quizzes this week',
+                subtitle: _digest.quizzesLine,
                 illustration: 'assets/images/home_quizzes.svg',
                 background: AppColors.tintSky,
                 foreground: AppColors.inkSky,
@@ -226,6 +260,53 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       ],
+    );
+  }
+
+  /// "BCS-7A has 6 new subjects", until they pick or say none are theirs.
+  Widget _buildOffersPill(BuildContext context) {
+    final n = _offers.length;
+    final classes = {for (final o in _offers) o.className};
+    final where = classes.length == 1 ? classes.first : 'Your class';
+
+    return InkWell(
+      onTap: () async {
+        Feel.tap();
+        await context.push(AppRoutes.classJoin);
+        if (mounted) await _load();
+      },
+      borderRadius: BorderRadius.circular(100),
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpacing.base,
+          vertical: AppSpacing.md,
+        ),
+        decoration: BoxDecoration(
+          color: AppColors.tintSky,
+          borderRadius: BorderRadius.circular(100),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.school_rounded, size: 18, color: AppColors.inkSky),
+            const SizedBox(width: AppSpacing.sm),
+            Expanded(
+              child: Text(
+                '$where has $n new ${n == 1 ? 'subject' : 'subjects'} · '
+                'pick yours',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: AppColors.inkSky,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            const Icon(
+              Icons.chevron_right_rounded,
+              size: 20,
+              color: AppColors.inkSky,
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -318,18 +399,40 @@ class _HomeScreenState extends State<HomeScreen> {
                     onTap: () => ItemDetailSheet.showTask(
                       context,
                       task: task,
-                      onToggle: () async {
-                        await _builder.toggleTask(task);
-                        await _load();
-                      },
-                    ).then((_) => _load()),
-                    onToggle: () async {
-                      await _builder.toggleTask(task);
-                      await _load();
-                    },
+                      onToggle: () => _toggle(task),
+                    ),
+                    onToggle: () => _toggle(task),
                   ),
                 ),
               ),
+      ],
+    );
+  }
+
+  /// What the CRs said this week that is news rather than work.
+  ///
+  /// "Tomorrow's class is cancelled" used to be in a notification and nowhere
+  /// else in the app: swiped away by accident, it was gone.
+  Widget _buildNews(BuildContext context) {
+    final news = _digest.news;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _SectionHeader(
+          title: 'From your class',
+          action: _digest.notices.length > 3 ? 'View all' : null,
+          onAction: () => InboxSheet.show(context, _digest, onToggle: _toggle),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        for (final post in news.take(3))
+          Padding(
+            padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+            child: NoticeRow(
+              post: post,
+              onTap: () => ItemDetailSheet.showNotice(context, post: post),
+            ),
+          ),
       ],
     );
   }
@@ -358,10 +461,8 @@ class _HomeScreenState extends State<HomeScreen> {
             separatorBuilder: (_, __) => const SizedBox(width: AppSpacing.md),
             itemBuilder: (context, index) => UpcomingCard(
               item: items[index],
-              onTap: () => ItemDetailSheet.showUpcoming(
-                context,
-                item: items[index],
-              ).then((_) => _load()),
+              onTap: () =>
+                  ItemDetailSheet.showUpcoming(context, item: items[index]),
             ),
           ),
         ),
@@ -386,8 +487,21 @@ class _HomeScreenState extends State<HomeScreen> {
     if (mounted) _load();
   }
 
+  bool _namingSelf = false;
+
   /// There is no account, so the name is simply a preference.
   Future<void> _editName() async {
+    // Two quick taps on the mascot used to ask twice.
+    if (_namingSelf) return;
+    _namingSelf = true;
+    try {
+      await _askName();
+    } finally {
+      _namingSelf = false;
+    }
+  }
+
+  Future<void> _askName() async {
     final controller = TextEditingController(text: _name);
 
     final name = await showDialog<String>(
@@ -398,8 +512,12 @@ class _HomeScreenState extends State<HomeScreen> {
         content: TextField(
           controller: controller,
           autofocus: true,
+          maxLength: 40,
           textCapitalization: TextCapitalization.words,
-          decoration: const InputDecoration(hintText: 'Your name'),
+          decoration: const InputDecoration(
+            hintText: 'Your name',
+            counterText: '',
+          ),
           onSubmitted: (value) => Navigator.of(ctx).pop(value),
         ),
         actions: [
@@ -433,20 +551,27 @@ class _SectionHeader extends StatelessWidget {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(
-          title,
-          style: Theme.of(
-            context,
-          ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+        Flexible(
+          child: Text(
+            title,
+            style: Theme.of(
+              context,
+            ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+          ),
         ),
         if (action != null)
           GestureDetector(
             onTap: onAction,
-            child: Text(
-              action!,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: AppColors.primary,
-                fontWeight: FontWeight.w700,
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              // The word alone is a target sixteen pixels tall.
+              padding: const EdgeInsets.fromLTRB(16, 10, 0, 10),
+              child: Text(
+                action!,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: AppColors.primary,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
           ),

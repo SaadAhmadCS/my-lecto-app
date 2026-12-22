@@ -9,6 +9,9 @@ class PageTitle extends StatelessWidget {
   final String title;
   final String subtitle;
   final bool showBack;
+
+  /// What the back button does, when it is not "leave this screen".
+  final VoidCallback? onBack;
   final Widget? trailing;
 
   const PageTitle({
@@ -16,6 +19,7 @@ class PageTitle extends StatelessWidget {
     required this.title,
     required this.subtitle,
     this.showBack = false,
+    this.onBack,
     this.trailing,
   });
 
@@ -34,8 +38,10 @@ class PageTitle extends StatelessWidget {
               ),
               child: InkWell(
                 customBorder: const CircleBorder(),
-                onTap: () =>
-                    context.canPop() ? context.pop() : context.go('/home'),
+                onTap:
+                    onBack ??
+                    () =>
+                        context.canPop() ? context.pop() : context.go('/home'),
                 child: const SizedBox(
                   width: 42,
                   height: 42,

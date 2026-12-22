@@ -15,7 +15,10 @@ class RecordingDatabase {
   /// 2: added `timetable_slots` for class reminders.
   /// 3: subjects gained `lab_of` and `teacher`; lab classes moved into their
   ///    own lab subjects.
-  static const int _dbVersion = 13;
+  static const int _dbVersion = 15;
+
+  @visibleForTesting
+  static int get version => _dbVersion;
 
   /// Subject used when a recording is started without picking one.
   static const String unsortedSubjectId = 'unsorted';
@@ -31,6 +34,11 @@ class RecordingDatabase {
   /// storage, which is a lot of plumbing for the one thing tests need.
   @visibleForTesting
   static void overrideForTesting(Database? db) => _database = db;
+
+  /// Build the schema a fresh install gets, for tests that need the real one.
+  @visibleForTesting
+  static Future<void> createForTesting(Database db) =>
+      _onCreate(db, _dbVersion);
 
   static Future<Database> _initDatabase() async {
     final dbPath = await getDatabasesPath();
@@ -131,6 +139,56 @@ class RecordingDatabase {
       await _addColumn(db, 'timetable_slots', 'class_subject_id', 'TEXT');
       await _createClassPostsTable(db);
     }
+    if (step(14)) await _addClassBookkeeping(db);
+    if (step(15)) await _addSemesters(db);
+  }
+
+  /// Which semester a subject belongs to, once that semester is over.
+  ///
+  /// Null for a subject still being taken. Set to "BCS-6A" or "Fall 2026"
+  /// when the class moves on, or when somebody files their own subjects away
+  /// at the end of a term: the folder and every lecture in it stay, but it
+  /// leaves the lists a student picks from every day.
+  static Future<void> _addSemesters(DatabaseExecutor db) async {
+    await _addColumn(db, 'subjects', 'ended_as', 'TEXT');
+    await _addColumn(db, 'subjects', 'ended_at', 'TEXT');
+  }
+
+  /// What lets the class refresh a phone without treading on the student.
+  ///
+  /// Until version 14 the class simply overwrote whatever it had put there
+  /// before. So a class somebody took off their timetable came back at the
+  /// next launch, a lecture they deleted came back, a subject they renamed
+  /// was renamed back, and notes they had pasted over the class's were
+  /// replaced. Each of these remembers one thing the student decided.
+  static Future<void> _addClassBookkeeping(DatabaseExecutor db) async {
+    // The student pasted their own notes into this lecture, so a correction
+    // from the class no longer replaces them.
+    await _addColumn(
+      db,
+      'recordings',
+      'notes_mine',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    // A class meeting they do not go to: the other lab group, say. Kept as a
+    // hidden row rather than deleted, so the next refresh knows not to add it.
+    await _addColumn(
+      db,
+      'timetable_slots',
+      'hidden',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    // What the class called this subject when it last filled it in. If the
+    // folder is called something else now, the student renamed it.
+    await _addColumn(db, 'subjects', 'class_name', 'TEXT');
+    // Lectures from the class that they deleted, so they stay deleted.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS class_gone (
+        id TEXT PRIMARY KEY,
+        class_subject_id TEXT,
+        gone_at TEXT NOT NULL
+      )
+    ''');
   }
 
   /// What the class representatives have announced, cached on the phone.
@@ -426,6 +484,8 @@ class RecordingDatabase {
     // install adds it here instead.
     await _addColumn(db, 'timetable_slots', 'class_subject_id', 'TEXT');
     await _createClassPostsTable(db);
+    await _addClassBookkeeping(db);
+    await _addSemesters(db);
     await _seedUnsorted(db);
   }
 
@@ -451,6 +511,8 @@ class RecordingDatabase {
         'recordings',
         'timetable_slots',
         'subjects',
+        'class_posts',
+        'class_gone',
       ]) {
         await txn.delete(table);
       }

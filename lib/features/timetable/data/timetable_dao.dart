@@ -1,3 +1,4 @@
+import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../recording/data/local/recording_database.dart';
@@ -6,6 +7,11 @@ import '../services/timetable_import.dart';
 import 'class_slot.dart';
 
 /// The weekly timetable, stored on the device.
+///
+/// Two kinds of class live in it. The student's own, which they can change and
+/// delete, and the ones their class provides, which follow the CR. Taking one
+/// of those off the timetable hides it: a deleted row would only be filled in
+/// again the next time the class is read.
 class TimetableDao {
   static const _uuid = Uuid();
 
@@ -19,15 +25,37 @@ class TimetableDao {
   Future<List<ClassSlot>> list() async {
     final db = await RecordingDatabase.database;
     final rows = await db.rawQuery(
-      '$_select ORDER BY t.weekday, t.start_minute',
+      '$_select WHERE t.hidden = 0 ORDER BY t.weekday, t.start_minute',
     );
     return rows.map(ClassSlot.fromRow).toList();
   }
 
   Future<ClassSlot?> get(String id) async {
     final db = await RecordingDatabase.database;
-    final rows = await db.rawQuery('$_select WHERE t.id = ?', [id]);
+    final rows = await db.rawQuery('$_select WHERE t.id = ? AND t.hidden = 0', [
+      id,
+    ]);
     return rows.isEmpty ? null : ClassSlot.fromRow(rows.first);
+  }
+
+  /// Classes the class provides that they took off their own timetable.
+  Future<List<ClassSlot>> hidden() async {
+    final db = await RecordingDatabase.database;
+    final rows = await db.rawQuery(
+      '$_select WHERE t.hidden = 1 ORDER BY t.weekday, t.start_minute',
+    );
+    return rows.map(ClassSlot.fromRow).toList();
+  }
+
+  /// Put a hidden class back.
+  Future<void> unhide(String id) async {
+    final db = await RecordingDatabase.database;
+    await db.update(
+      'timetable_slots',
+      {'hidden': 0},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
   }
 
   /// The class on right now (or about to start), if any.
@@ -60,8 +88,7 @@ class TimetableDao {
         isLab: isLab,
       );
       for (final weekday in weekdays) {
-        await txn.insert('timetable_slots', {
-          'id': _uuid.v4(),
+        await _put(txn, {
           'subject_id': subject,
           'weekday': weekday,
           'start_minute': startMinute,
@@ -73,6 +100,42 @@ class TimetableDao {
         });
       }
     });
+  }
+
+  /// Add one class, unless it is already there.
+  ///
+  /// The same subject at the same hour of the same day is the same class.
+  /// Twice on the timetable it is two reminders for one lecture. One the class
+  /// provides keeps the class's room and times, and comes back if it was
+  /// hidden: they have just said they go to it.
+  static Future<void> _put(
+    DatabaseExecutor db,
+    Map<String, Object?> slot,
+  ) async {
+    final same = await db.query(
+      'timetable_slots',
+      columns: ['id', 'class_subject_id'],
+      where: 'subject_id = ? AND weekday = ? AND start_minute = ?',
+      whereArgs: [slot['subject_id'], slot['weekday'], slot['start_minute']],
+      limit: 1,
+    );
+    if (same.isEmpty) {
+      await db.insert('timetable_slots', {'id': _uuid.v4(), ...slot});
+      return;
+    }
+    await db.update(
+      'timetable_slots',
+      {
+        'hidden': 0,
+        'remind': slot['remind'],
+        if (same.first['class_subject_id'] == null) ...{
+          'end_minute': slot['end_minute'],
+          'room': slot['room'],
+        },
+      },
+      where: 'id = ?',
+      whereArgs: [same.first['id']],
+    );
   }
 
   Future<void> update({
@@ -102,7 +165,9 @@ class TimetableDao {
         'is_lab': isLab ? 1 : 0,
         'remind': remind ? 1 : 0,
       },
-      where: 'id = ?',
+      // Never one the class provides: the next sync would put it back, and
+      // until then the phone would be wrong about where the lecture is.
+      where: 'id = ? AND class_subject_id IS NULL',
       whereArgs: [id],
     );
   }
@@ -117,9 +182,23 @@ class TimetableDao {
     );
   }
 
+  /// Take a class off the timetable.
   Future<void> delete(String id) async {
     final db = await RecordingDatabase.database;
-    await db.delete('timetable_slots', where: 'id = ?', whereArgs: [id]);
+    await db.transaction((txn) async {
+      final own = await txn.delete(
+        'timetable_slots',
+        where: 'id = ? AND class_subject_id IS NULL',
+        whereArgs: [id],
+      );
+      if (own > 0) return;
+      await txn.update(
+        'timetable_slots',
+        {'hidden': 1},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
   }
 
   /// Save a whole imported timetable at once.
@@ -128,8 +207,8 @@ class TimetableDao {
   /// abbreviate (see [TimetableImport.sameCourse]), so "Intro to Computer
   /// Arch" finds "Introduction to Computer Architecture" — and missing
   /// subjects are created, coloured from [palette] with colours already in
-  /// use skipped first. With [replace], the current timetable is cleared
-  /// first. All or nothing.
+  /// use skipped first. With [replace], the classes they put in themselves are
+  /// cleared first; the ones their class provides stay. All or nothing.
   ///
   /// Returns how many subjects were created.
   Future<int> importClasses(
@@ -157,7 +236,9 @@ class TimetableDao {
         ...palette,
       ];
 
-      if (replace) await txn.delete('timetable_slots');
+      if (replace) {
+        await txn.delete('timetable_slots', where: 'class_subject_id IS NULL');
+      }
 
       var created = 0;
       for (final c in classes) {
@@ -183,8 +264,7 @@ class TimetableDao {
           isLab: isLab,
         );
 
-        await txn.insert('timetable_slots', {
-          'id': _uuid.v4(),
+        await _put(txn, {
           'subject_id': filedUnder,
           'weekday': c.weekday,
           'start_minute': c.startMinute,
@@ -200,6 +280,12 @@ class TimetableDao {
   }
 
   static String? _match(List<(String, String)> known, String name) {
+    // Spelled the same first: "Computer Programming" is close enough to a good
+    // many names, and one of them may simply be it.
+    final exactly = name.trim().toLowerCase();
+    for (final (existing, id) in known) {
+      if (existing.trim().toLowerCase() == exactly) return id;
+    }
     for (final (existing, id) in known) {
       if (TimetableImport.sameCourse(existing, name)) return id;
     }

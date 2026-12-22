@@ -1,5 +1,4 @@
-import 'package:sqflite/sqflite.dart';
-
+import '../../../core/utils/local_changes.dart';
 import '../../recording/data/local/recording_database.dart';
 
 /// One thing a class representative announced, as this phone has it.
@@ -16,6 +15,7 @@ class ClassPost {
     this.subjectName,
     this.subjectColor,
     this.doneAt,
+    this.seen = true,
   });
 
   final String id;
@@ -36,6 +36,9 @@ class ClassPost {
   /// finishing an assignment must not finish it for the other thirty-nine.
   final DateTime? doneAt;
 
+  /// Whether the inbox has been opened since this arrived.
+  final bool seen;
+
   bool get done => doneAt != null;
 
   /// Something to do, as opposed to something to know.
@@ -44,6 +47,15 @@ class ClassPost {
   /// cancelled" does not — it is news, and putting it in Tasks would mean
   /// ticking off a thing nobody has to do.
   bool get isWork => kind == 'assignment' || kind == 'quiz';
+
+  /// The one or two words this goes by.
+  String get label => switch (kind) {
+    'assignment' => 'Assignment',
+    'quiz' => 'Quiz',
+    'slides' => 'Slides',
+    'cancelled' => 'Class cancelled',
+    _ => 'Notice',
+  };
 
   static ClassPost fromRow(Map<String, Object?> row) => ClassPost(
     id: row['id'] as String,
@@ -59,6 +71,7 @@ class ClassPost {
     subjectName: row['subject_name'] as String?,
     subjectColor: row['color'] as String?,
     doneAt: DateTime.tryParse(row['done_at'] as String? ?? '')?.toLocal(),
+    seen: row['seen'] != 0,
   );
 }
 
@@ -82,33 +95,26 @@ class ClassPostsDao {
     return [for (final row in rows) ClassPost.fromRow(row)];
   }
 
-  /// Tick one off, or put it back.
-  Future<void> setDone(String id, bool done) async {
+  /// Tick one off, or put it back. False when it is not there any more: the
+  /// CR took it down while it was on the screen.
+  Future<bool> setDone(String id, bool done) async {
     final db = await RecordingDatabase.database;
-    await db.update(
+    final changed = await db.update(
       'class_posts',
       {'done_at': done ? DateTime.now().toIso8601String() : null},
       where: 'id = ?',
       whereArgs: [id],
     );
+    if (changed > 0) LocalChanges.bump();
+    return changed > 0;
   }
 
-  /// How many have not been looked at, for the badge.
-  Future<int> unseenCount() async {
-    final db = await RecordingDatabase.database;
-    final rows = await db.rawQuery(
-      'SELECT COUNT(*) AS n FROM class_posts WHERE seen = 0',
-    );
-    return (rows.first['n'] as int?) ?? 0;
-  }
-
+  /// The inbox was opened, so the bell has nothing new to say.
   Future<void> markAllSeen() async {
     final db = await RecordingDatabase.database;
-    await db.update(
-      'class_posts',
-      {'seen': 1},
-      where: 'seen = 0',
-      conflictAlgorithm: ConflictAlgorithm.ignore,
-    );
+    final changed = await db.update('class_posts', {
+      'seen': 1,
+    }, where: 'seen = 0');
+    if (changed > 0) LocalChanges.bump();
   }
 }

@@ -4,6 +4,11 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+/// An error that already says, for the person using the app, what went wrong.
+abstract interface class ExplainedError {
+  String get message;
+}
+
 /// Turns exceptions into sentences a person can act on.
 ///
 /// Raw exception text never reaches the UI; it goes to the log.
@@ -21,6 +26,7 @@ class ErrorMessages {
         : 'Couldn\'t $action. Please try again.';
 
     return switch (error) {
+      ExplainedError(:final message) => message,
       // Nothing here talks to a server, but file and storage work still
       // fails in ways worth naming.
       FileSystemException() => _file(error) ?? fallback,

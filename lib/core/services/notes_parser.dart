@@ -142,17 +142,71 @@ class ParsedNotes {
 /// " * " rather than "- ". Matching is therefore done on normalised text and
 /// accepts headings with or without markers, with emoji, numbering or trailing
 /// colons, and with reasonable synonyms.
+///
+/// This file is also compiled to JavaScript for the study site, which iPhones
+/// open. Safari before iOS 16.4 refuses a whole script over one lookbehind, so
+/// there must never be a `(?<=` or `(?<!` in any pattern here.
 class NotesParser {
   /// A heading written with markdown markers (`##` or `**bold**`).
+  ///
+  /// Bold only counts when it is the whole line and one piece: "**Quiz 1** —
+  /// covers **everything**" is an item with two bold words in it, and reading
+  /// it as a heading used to throw the quiz away.
   static final RegExp _markdownHeading = RegExp(
-    r'^\s{0,3}(?:#{1,6}\s+(.+?)|\*\*(.+?)\*\*)\s*:?\s*$',
+    r'^\s{0,3}(?:(#{1,6})\s+(.+?)|\*\*([^*]+)\*\*)\s*:?\s*$',
   );
   static final RegExp _task = RegExp(r'^\s*[-*+•]\s*\[( |x|X)\]\s*(.+)$');
   static final RegExp _bullet = RegExp(r'^\s*[-*+•]\s+(.+)$');
+
+  // What can stand in front of a list item. A bullet has to be followed by a
+  // space or a box, so `**bold**` and `-5` are left alone.
+  static final RegExp _firstMark = RegExp(
+    r'^[-*+•●▪◦‣–—](?=\s|\\?\[|[☐☑☒]|$)\s*',
+  );
+  static final RegExp _nextMark = RegExp(r'^[-*•●▪◦‣](?=\s|\\?\[|[☐☑☒]|$)\s*');
+  static final RegExp _numberMark = RegExp(r'^\d{1,3}[.)](?=\s)\s*');
+
+  /// A tick box however it was typed: `[ ]`, `[]`, `[x]`, `\[ \]`, `☐`.
+  static final RegExp _looseBox = RegExp(
+    r'^(?:\\?\[\s?([xX✓✔]?)\s?\\?\](?![(\[])|[☐☑☒])\s*',
+  );
+
+  /// Only the shapes that can mean nothing else, for sections where "[] — an
+  /// empty list" is a perfectly good thing to say.
+  static final RegExp _strictBox = RegExp(r'^\\?\[([ xX])\\?\]\s+');
+
+  static final RegExp _words = RegExp(r'[\p{L}\p{N}]', unicode: true);
+
+  /// Ruled lines left hanging at the end of a section.
+  static final RegExp _rulesAtEnd = RegExp(r'(?:(?:^|\n)\s*[-*_]{3,}\s*)+$');
+
   static final RegExp _leadingDate = RegExp(
-    r'^\s*[-*+•]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s*(?:[—–\-:]\s*)?(.*)$',
+    r'^\**(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\**'
+    r'\s*(?:[—–\-:]\s*)?(.*)$',
   );
   static final RegExp _isoDate = RegExp(r'\d{4}-\d{2}-\d{2}');
+
+  static const _dayName =
+      r'(?:\b(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)'
+      r'(?:day)?,?\s*)';
+  static const _oneDate = '$_dayName?\\**\\d{4}-\\d{2}-\\d{2}\\**';
+
+  /// A date and the words that introduce it: "(due 2026-09-28)", "on Monday
+  /// 2026-10-12", "2026-10-12 to 2026-10-16".
+  static final RegExp _dateSaid = RegExp(
+    r'[(\[]?\s*'
+    r'(?:\**\b(?:due(?:\s+date)?|deadline|submission(?:\s+date)?|date)\b'
+    r'\**\s*:?\**\s*)?'
+    r'(?:\b(?:is|on|by|before)\s+)*'
+    '$_oneDate(?:\\s*(?:to|until|till|through|and|[–—-])\\s*$_oneDate)?'
+    '(?:\\s*\\($_dayName\\))?'
+    r'\s*[)\]]?',
+    caseSensitive: false,
+  );
+  static final RegExp _introducesDate = RegExp(
+    r'^\W*(?:due|deadline|submission|date)\b',
+    caseSensitive: false,
+  );
 
   /// " — " between the parts of an item line, as the prompt asks for.
   static final RegExp _separator = RegExp(r'\s+[—–]\s+|\s+-\s+');
@@ -161,14 +215,20 @@ class NotesParser {
   static const _maxHeadingChars = 60;
   static const _maxHeadingWords = 6;
 
+  /// Deeper than any `#`: a bold line names something inside a section more
+  /// often than it starts one.
+  static const _boldLevel = 7;
+
   static ParsedNotes parse(String markdown) {
-    final lines = markdown.split('\n');
+    // A reply that has been through Windows ends its lines in \r, which no
+    // pattern here would match past. Line numbers are unchanged by this.
+    final lines = markdown.replaceAll('\r', '').split('\n');
 
     final summaryLines = <String>[];
     final concepts = <String>[];
-    final tasks = <NoteTask>[];
-    final assignments = <NoteTask>[];
-    final quizzes = <NoteQuiz>[];
+    final tasks = <_Draft>[];
+    final assignments = <_Draft>[];
+    final quizzes = <_Draft>[];
     final important = <String>[];
     final examHints = <String>[];
     final studyGuideLines = <String>[];
@@ -177,16 +237,61 @@ class NotesParser {
     final extraSections = <NoteSection>[];
 
     var section = _Section.none;
+    var sectionLevel = 0;
     var extraTitle = '';
     final extraBody = <String>[];
 
+    // Where the last piece of work was written, so what is indented under it
+    // is read as more about it rather than as work of its own.
+    _Draft? under;
+    var underIndent = 0;
+    var underLine = -1;
+
+    // Whether this section's items have bullets at all. Some apps strip them.
+    var marked = false;
+
     void flushExtra() {
-      final body = extraBody.join('\n').trim();
-      if (body.isNotEmpty || extraTitle.isNotEmpty) {
+      final body = extraBody.join('\n').replaceFirst(_rulesAtEnd, '').trim();
+      if (_words.hasMatch(body) || extraTitle.isNotEmpty) {
         extraSections.add(NoteSection(title: extraTitle, body: body));
       }
       extraTitle = '';
       extraBody.clear();
+    }
+
+    void work(List<_Draft> list, String line, int i) {
+      final lead = _lead(line, loose: true);
+      if (!_isWork(lead.text)) return;
+
+      final width = lead.indent.length;
+      final parent = under;
+      if (parent != null && !lead.boxed) {
+        final nested = width >= underIndent + 2;
+        // A line that simply carries on from the one above it.
+        final wrapped = marked && !lead.marked && underLine == i - 1;
+        if (nested || wrapped) {
+          parent.add(lead.text);
+          underLine = i;
+          return;
+        }
+      }
+      if (identical(list, tasks) && !lead.marked && !lead.boxed) {
+        // Among bulleted tasks a loose sentence is a remark, not homework.
+        // With no bullets anywhere it is homework that lost its bullet.
+        if (marked || lead.text.endsWith(':')) return;
+      }
+
+      final item = _draft(
+        lead.text,
+        i,
+        done: lead.done,
+        fallback: identical(list, quizzes) ? 'Quiz or exam' : 'Assignment',
+        split: !identical(list, tasks),
+      );
+      list.add(item);
+      under = item;
+      underIndent = width;
+      underLine = i;
     }
 
     for (var i = 0; i < lines.length; i++) {
@@ -194,50 +299,91 @@ class NotesParser {
       final heading = _headingOf(line);
 
       if (heading != null) {
+        final name = _normalize(heading.text);
+
         // Topic headings inside the lecture notes belong to them. Only a
         // heading naming another section of the reply ends the notes.
-        if (section == _Section.studyGuide &&
-            !_endsStudyGuide(_normalize(heading))) {
-          studyGuideLines.add('### ${_topicTitle(heading)}');
+        if (section == _Section.studyGuide && !_endsStudyGuide(name)) {
+          studyGuideLines.add('### ${_topicTitle(heading.text)}');
           continue;
         }
-        if (section == _Section.other) flushExtra();
-        final next = _sectionFor(_normalize(heading));
-        if (next == _Section.none) {
-          // Unknown heading: keep it verbatim rather than losing what follows.
-          section = _Section.other;
-          extraTitle = heading.trim();
-        } else {
-          section = next;
+
+        final next = _sectionFor(name);
+        final list = switch (section) {
+          _Section.tasks => tasks,
+          _Section.assignments => assignments,
+          _Section.quizzes => quizzes,
+          _ => null,
+        };
+
+        // "**Assignment 1: ER diagram**" under Assignments is an assignment,
+        // not a second Assignments heading.
+        final namesAnItem =
+            list != null &&
+            heading.level > 0 &&
+            !_isPlainHeading(name) &&
+            _isWork(heading.text) &&
+            (next == section ||
+                (next == _Section.none &&
+                    sectionLevel > 0 &&
+                    heading.level > sectionLevel &&
+                    heading.level < _boldLevel));
+        if (namesAnItem) {
+          final item = _draft(
+            heading.text,
+            i,
+            done: false,
+            fallback: identical(list, quizzes) ? 'Quiz or exam' : 'Assignment',
+            split: !identical(list, tasks),
+          );
+          list.add(item);
+          under = item;
+          // Every unticked line beneath it is about it, however indented.
+          underIndent = -2;
+          underLine = i;
+          marked = true;
+          continue;
         }
-        continue;
+
+        // A bare line can be an item that lost its bullet: "Exam next week"
+        // under Important is news, not the start of the Quizzes section.
+        final isLooseItem =
+            heading.level == 0 &&
+            _isList(section) &&
+            !marked &&
+            !heading.text.endsWith(':') &&
+            !_isPlainHeading(name) &&
+            !_nextIsMarked(lines, i);
+
+        if (!isLooseItem) {
+          if (section == _Section.other) flushExtra();
+          if (next == _Section.none) {
+            // Unknown heading: keep it verbatim rather than losing what
+            // follows.
+            section = _Section.other;
+            extraTitle = heading.text.trim();
+          } else {
+            section = next;
+          }
+          sectionLevel = heading.level;
+          under = null;
+          marked = false;
+          continue;
+        }
       }
 
       switch (section) {
         case _Section.summary:
-          if (line.trim().isNotEmpty) summaryLines.add(line.trim());
+          if (_words.hasMatch(line)) summaryLines.add(line.trim());
         case _Section.concepts:
           final item = _item(line);
           if (item != null) concepts.add(item);
         case _Section.tasks:
-          final task = _task.firstMatch(line);
-          if (task != null && !_isInstructionLeak(task.group(2)!)) {
-            final (text, at) = splitTime(task.group(2)!.trim());
-            tasks.add(
-              NoteTask(
-                text: text,
-                done: task.group(1)!.toLowerCase() == 'x',
-                lineIndex: i,
-                at: at,
-              ),
-            );
-          }
+          work(tasks, line, i);
         case _Section.assignments:
-          final assignment = _assignment(line, i);
-          if (assignment != null) assignments.add(assignment);
+          work(assignments, line, i);
         case _Section.quizzes:
-          final quiz = _quiz(line);
-          if (quiz != null) quizzes.add(quiz);
+          work(quizzes, line, i);
         case _Section.important:
           final item = _item(line);
           if (item != null) important.add(item);
@@ -247,25 +393,8 @@ class NotesParser {
         case _Section.studyGuide:
           studyGuideLines.add(line);
         case _Section.deadlines:
-          if (line.trim().isEmpty) continue;
-          final dated = _leadingDate.firstMatch(line);
-          if (dated != null && dated.group(2)!.trim().isNotEmpty) {
-            deadlines.add(
-              NoteDeadline(
-                rawDate: dated.group(1)!,
-                description: splitTime(dated.group(2)!.trim()).$1,
-                date: DateTime.tryParse(dated.group(1)!),
-              ),
-            );
-          } else {
-            final bullet = _bullet.firstMatch(line);
-            deadlines.add(
-              NoteDeadline(
-                rawDate: '',
-                description: splitTime((bullet?.group(1) ?? line).trim()).$1,
-              ),
-            );
-          }
+          final deadline = _deadline(line);
+          if (deadline != null) deadlines.add(deadline);
         case _Section.transcript:
           transcriptLines.add(line);
         case _Section.other:
@@ -274,41 +403,44 @@ class NotesParser {
           // Text before any heading — keep it as an untitled section.
           if (line.trim().isNotEmpty) extraBody.add(line);
       }
+
+      if (!marked && _isList(section)) {
+        final lead = _lead(line, loose: true);
+        marked = (lead.marked || lead.boxed) && _words.hasMatch(lead.text);
+      }
     }
 
     if (section == _Section.other || extraBody.isNotEmpty) flushExtra();
 
     // Checklist items sometimes appear with no Tasks heading at all. Lines
-    // already read as assignments are theirs, not tasks.
+    // already read as assignments or quizzes are theirs, not tasks.
     if (tasks.isEmpty) {
-      final taken = {for (final a in assignments) a.lineIndex};
+      final taken = {
+        for (final a in assignments) a.lineIndex,
+        for (final q in quizzes) q.lineIndex,
+      };
       for (var i = 0; i < lines.length; i++) {
         if (taken.contains(i)) continue;
-        final task = _task.firstMatch(lines[i]);
-        if (task != null && !_isInstructionLeak(task.group(2)!)) {
-          final (text, at) = splitTime(task.group(2)!.trim());
-          tasks.add(
-            NoteTask(
-              text: text,
-              done: task.group(1)!.toLowerCase() == 'x',
-              lineIndex: i,
-              at: at,
-            ),
-          );
-        }
+        final lead = _lead(lines[i], loose: true);
+        if (!lead.boxed || !lead.marked || !_isWork(lead.text)) continue;
+        tasks.add(
+          _draft(lead.text, i, done: lead.done, fallback: 'Task', split: false),
+        );
       }
     }
 
     final transcript = transcriptLines.join('\n').trim();
-    final studyGuide = _withTopicHeadings(studyGuideLines).trim();
+    final studyGuide = _withTopicHeadings(
+      studyGuideLines,
+    ).replaceFirst(_rulesAtEnd, '').trim();
 
     return ParsedNotes(
       rawMarkdown: markdown,
       summary: summaryLines.isEmpty ? null : summaryLines.join('\n'),
       concepts: concepts,
-      tasks: tasks,
-      assignments: assignments,
-      quizzes: quizzes,
+      tasks: [for (final t in tasks) t.asTask],
+      assignments: [for (final a in assignments) a.asTask],
+      quizzes: [for (final q in quizzes) q.asQuiz],
       important: important,
       examHints: examHints,
       studyGuide: studyGuide.isEmpty ? null : studyGuide,
@@ -318,99 +450,198 @@ class NotesParser {
     );
   }
 
+  /// Everything that stands in front of a list item, taken off it.
+  ///
+  /// Chat apps and people paste lists into lists, so one item turns up as
+  /// "* * [x] Lab 3", "- [ ] [ ] Lab 3", "1. ☐ Lab 3" or "[ ] Lab 3". All of
+  /// them are called "Lab 3"; showing the leftovers as part of the name is how
+  /// the class ended up with an assignment called "* [x] Assignment 1".
+  ///
+  /// Only a box straight after the first bullet can be a tick the student
+  /// made, because that is the only place the app ever writes one. A box
+  /// further in came with the text, and is somebody else's opinion.
+  static _Lead _lead(String line, {bool loose = false}) {
+    final indent = RegExp(r'^\s*').stringMatch(line) ?? '';
+    var rest = line.substring(indent.length);
+    var marker = '';
+    var marks = 0;
+    var boxed = false;
+    var done = false;
+
+    while (rest.isNotEmpty) {
+      final mark = marks == 0 && !boxed
+          ? _firstMark.firstMatch(rest) ?? _numberMark.firstMatch(rest)
+          : _nextMark.firstMatch(rest);
+      if (mark != null) {
+        if (marks == 0) marker = mark.group(0)!.trim();
+        marks++;
+        rest = rest.substring(mark.end);
+        continue;
+      }
+      final box = (loose ? _looseBox : _strictBox).firstMatch(rest);
+      if (box == null) break;
+      if (!boxed) {
+        done = marks <= 1 && box.group(1)?.toLowerCase() == 'x';
+        boxed = true;
+      }
+      rest = rest.substring(box.end);
+    }
+    // "[ ] — due Friday": the dash belonged to a name that is not there.
+    if (boxed) rest = rest.replaceFirst(RegExp(r'^[—–]\s+'), '');
+
+    return _Lead(
+      indent: indent,
+      marker: marker,
+      marks: marks,
+      boxed: boxed,
+      done: done,
+      text: rest.trim(),
+    );
+  }
+
+  /// Whether [text] says anything worth listing: not an empty box, a ruled
+  /// line, "None", or the AI talking about its own instructions.
+  static bool _isWork(String text) =>
+      _words.hasMatch(text) && !_isNothing(text) && !_isInstructionLeak(text);
+
+  static bool _isList(_Section section) => switch (section) {
+    _Section.tasks ||
+    _Section.assignments ||
+    _Section.quizzes ||
+    _Section.important ||
+    _Section.examHints ||
+    _Section.concepts ||
+    _Section.deadlines => true,
+    _ => false,
+  };
+
+  /// Whether the next line with anything on it is a bulleted one.
+  static bool _nextIsMarked(List<String> lines, int from) {
+    for (var i = from + 1; i < lines.length; i++) {
+      if (lines[i].trim().isEmpty) continue;
+      final lead = _lead(lines[i], loose: true);
+      return lead.marked || lead.boxed;
+    }
+    return false;
+  }
+
   /// A bullet's text, or the whole line when an app dropped the marker.
   static String? _item(String line) {
-    final trimmed = line.trim();
-    if (trimmed.isEmpty) return null;
-    final bullet = _bullet.firstMatch(line);
-    final text = (bullet?.group(1) ?? trimmed).trim();
+    final text = _lead(line).text;
     // "None" and friends: the AI saying a section is empty.
-    if (_isNothing(text) || _isInstructionLeak(text)) return null;
-    return text;
+    return _isWork(text) ? text : null;
   }
 
-  /// "- [ ] Lab report 3 — due 2026-10-01 — submit on the portal, 10 marks".
+  /// "Lab report 3 — due 2026-10-01 — submit on the portal, 10 marks", or
+  /// "2026-09-28 — Quiz 2 on eigenvalues — covers ch 5, closed book".
   ///
-  /// The box is optional: an app that drops it still gives an assignment,
-  /// just an unticked one.
-  static NoteTask? _assignment(String line, int index) {
-    final boxed = _task.firstMatch(line);
-    final raw = boxed?.group(2)?.trim() ?? _item(line);
-    if (raw == null || _isNothing(raw) || _isInstructionLeak(raw)) return null;
+  /// The name is the first part that says something other than a date, and
+  /// everything else that was said is kept: a time ("due 2026-10-01 at 11:59
+  /// pm") and a date in the middle of a sentence both used to be dropped.
+  static _Draft _draft(
+    String raw,
+    int index, {
+    required bool done,
+    required String fallback,
+    required bool split,
+  }) {
     final (text, at) = splitTime(raw);
+    if (!split) {
+      return _Draft(_plain(text), lineIndex: index, done: done, at: at);
+    }
 
-    final dateMatch = _isoDate.firstMatch(text);
-    final parts = text
-        .split(_separator)
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty)
-        .toList();
-    if (parts.isEmpty) return null;
+    String? name;
+    final said = <String>[];
+    for (final part in text.split(_separator)) {
+      final words = _withoutDate(part, isName: name == null);
+      if (!_words.hasMatch(words)) continue;
+      if (name == null) {
+        name = _plain(words);
+      } else {
+        said.add(_plain(words));
+      }
+    }
 
-    // The name is the first part that is not just a date.
-    final nameIndex = _isoDate.hasMatch(parts.first) && parts.length > 1
-        ? 1
-        : 0;
-    // A part carrying the due date ("due 2026-10-01") is not a detail.
-    final rest = [
-      for (var i = 0; i < parts.length; i++)
-        if (i != nameIndex && !_isoDate.hasMatch(parts[i])) parts[i],
-    ];
-
-    return NoteTask(
-      text: parts[nameIndex],
-      done: boxed?.group(1)?.toLowerCase() == 'x',
+    return _Draft(
+      name ?? fallback,
       lineIndex: index,
-      due: dateMatch == null ? null : DateTime.tryParse(dateMatch.group(0)!),
-      details: rest.isEmpty ? null : rest.join(' · '),
+      done: done,
       at: at,
+      rawDate: _isoDate.firstMatch(text)?.group(0) ?? '',
+      said: said,
     );
   }
 
-  /// "- 2026-09-28 — Quiz 2 on eigenvalues — covers ch 5, closed book".
-  static NoteQuiz? _quiz(String line) {
-    final raw = _item(line);
-    if (raw == null) return null;
-    final (text, at) = splitTime(raw);
+  static String _plain(String text) => text.replaceAll('**', '').trim();
 
-    final dateMatch = _isoDate.firstMatch(text);
-    final parts = text
-        .split(_separator)
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty)
-        .toList();
-    if (parts.isEmpty) return null;
+  /// [part] without the due date it carries, but with everything else it
+  /// said. A date that is part of the sentence — "covers everything up to
+  /// 2026-10-01" — stays where it is.
+  static String _withoutDate(String part, {bool isName = false}) => part
+      .replaceAllMapped(_dateSaid, (m) {
+        final said = m.group(0)!;
+        final atStart = part.substring(0, m.start).trim().isEmpty;
+        final atEnd = part.substring(m.end).trim().isEmpty;
+        return atStart || (isName && atEnd) || _introducesDate.hasMatch(said)
+            ? ' '
+            : said;
+      })
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .replaceAll(RegExp(r'^[\s,;:–—-]+|[\s,;:–—-]+$'), '');
 
-    final nameIndex = _isoDate.hasMatch(parts.first) && parts.length > 1
-        ? 1
-        : 0;
-    final rest = [
-      for (var i = 0; i < parts.length; i++)
-        if (i != nameIndex &&
-            !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(parts[i]))
-          parts[i],
-    ];
+  static NoteDeadline? _deadline(String line) {
+    final raw = _lead(line, loose: true).text;
+    if (!_isWork(raw)) return null;
+    final (text, _) = splitTime(raw);
 
-    return NoteQuiz(
-      title: parts[nameIndex],
-      rawDate: dateMatch?.group(0) ?? '',
-      date: dateMatch == null ? null : DateTime.tryParse(dateMatch.group(0)!),
-      details: rest.isEmpty ? null : rest.join(' · '),
-      at: at,
-    );
+    final dated = _leadingDate.firstMatch(text);
+    if (dated != null && _words.hasMatch(dated.group(2)!)) {
+      return NoteDeadline(
+        rawDate: dated.group(1)!,
+        description: dated.group(2)!.trim(),
+        date: DateTime.tryParse(dated.group(1)!),
+      );
+    }
+
+    // "Guest lecture — 2026-10-10": the date is just as good at the end.
+    final iso = _isoDate.firstMatch(text)?.group(0);
+    if (iso != null) {
+      final words = _withoutDate(text, isName: true);
+      if (_words.hasMatch(words)) {
+        return NoteDeadline(
+          rawDate: iso,
+          description: words,
+          date: DateTime.tryParse(iso),
+        );
+      }
+    }
+    return NoteDeadline(rawDate: '', description: text);
   }
 
   /// "[1:02:15]", "(42:10)" or "[at 0:42:10]": where in the recording a
   /// line was said. The prompt asks for one on every announcement, so the
   /// student can listen to the moment instead of trusting the AI.
+  ///
+  /// A stretch, "[1:02:15 – 1:05:00]", or two moments, "[0:42, 1:10]", give
+  /// the first of them.
   static final RegExp _time = RegExp(
-    r'\s*[\[(]\s*(?:at\s+)?((?:\d{1,2}:)?\d{1,2}:\d{2})\s*[\])]',
+    r'\s*[\[(]\s*(?:at\s+)?((?:\d{1,2}:)?\d{1,2}:\d{2})'
+    r'(?:\s*(?:[-–—,&]|to|and)\s*(?:\d{1,2}:)?\d{1,2}:\d{2})*\s*[\])]',
+  );
+
+  /// "due 2026-10-01 (23:59)": an hour of the day, not a moment in the
+  /// recording.
+  static final RegExp _clockAfterDate = RegExp(
+    r'\d{4}-\d{2}-\d{2}\**\s*\(\s*(?:at\s+)?\d{1,2}:\d{2}\s*\)$',
   );
 
   /// [text] without its trailing time, and the time.
   static (String, Duration?) splitTime(String text) {
     final match = _time.allMatches(text).lastOrNull;
     if (match == null) return (text, null);
+    if (_clockAfterDate.hasMatch(text.substring(0, match.end))) {
+      return (text, null);
+    }
     final parts = match.group(1)!.split(':').map(int.parse).toList();
     final at = parts.length == 3
         ? Duration(hours: parts[0], minutes: parts[1], seconds: parts[2])
@@ -422,12 +653,33 @@ class NotesParser {
     return (rest, at);
   }
 
-  /// Every checkbox unticked. Pasted notes start that way: the AI cannot
-  /// know what the student has done, however it marks the boxes.
-  static String untickAll(String markdown) => markdown.replaceAllMapped(
-    RegExp(r'^(\s*[-*+•]\s*)\[[xX]\]', multiLine: true),
-    (m) => '${m.group(1)}[ ]',
-  );
+  /// The notes as the app keeps them: one bullet and one empty box in front
+  /// of each piece of work, whatever the reply had there.
+  ///
+  /// Pasted notes start unticked because the AI cannot know what the student
+  /// has done, however it marks the boxes. The same goes for a lecture that
+  /// arrives from the class: the ticks in it are the sender's, not yours.
+  static String untickAll(String markdown) {
+    var inCode = false;
+    return markdown
+        .replaceAll('\r', '')
+        .split('\n')
+        .map((line) {
+          if (line.trimLeft().startsWith('```')) inCode = !inCode;
+          if (inCode) return line;
+          final lead = _lead(line, loose: true);
+          // Nothing but a box: an item with no text in it.
+          if (!_words.hasMatch(lead.text)) return lead.boxed ? '' : line;
+          if (lead.boxed) return _boxed(lead, done: false);
+          return lead.marks > 1
+              ? '${lead.indent}${lead.bullet} ${lead.text}'
+              : line;
+        })
+        .join('\n');
+  }
+
+  static String _boxed(_Lead lead, {required bool done}) =>
+      '${lead.indent}${lead.bullet} [${done ? 'x' : ' '}] ${lead.text}';
 
   /// A line about the prompt itself — "review the lecto_prompt.txt file" —
   /// which an AI sometimes lists as if it were part of the lecture.
@@ -510,20 +762,33 @@ class NotesParser {
     'full transcript',
   }.contains(name);
 
+  /// "None", and the ways an AI spells it out: "No quizzes or exams were
+  /// mentioned in this lecture."
+  ///
+  /// Kept narrow on purpose. "None of the derivations will be asked" and "No
+  /// extension will be given" are each worth more than anything else on the
+  /// page, so only a sentence saying that the section is empty counts.
+  static final RegExp _emptySection = RegExp(
+    r'^(?:none|nothing|no (?:(?:new|specific|graded|ungraded|upcoming|other|'
+    r'explicit|exam|important|further|additional|formal|or|and|assignments?|'
+    r'homework|coursework|work|quiz|quizzes|exams?|tests?|tasks?|deadlines?|'
+    r'dates?|hints?|tips?|announcements?|instructions?|reminders?|'
+    r'assessments?|items?)(?: |$))+)'
+    r'(?: ?(?:was|were|is|are|has been|have been|explicitly|specifically|'
+    r'else|given|mentioned|announced|set|assigned|discussed|stated|'
+    r'specified|provided|identified|noted|found|yet|so far|here|today|in|'
+    r'during|for|by|at|on|this|the|lecture|lecturer|class|session|recording|'
+    r'audio|part|section|segment|clip|transcript|teacher|instructor))*$',
+  );
+
   static bool _isNothing(String text) {
-    final t = text.toLowerCase().replaceAll(RegExp(r'[^a-z ]'), '').trim();
-    return const {
-      'none',
-      'none mentioned',
-      'nothing',
-      'nothing mentioned',
-      'na',
-      'not mentioned',
-      'no assignments',
-      'no quizzes',
-      'no hints',
-      'no exam hints',
-    }.contains(t);
+    final t = text
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z ]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return const {'na', 'not mentioned', 'not applicable'}.contains(t) ||
+        _emptySection.hasMatch(t);
   }
 
   /// Flip one checklist item and return the rewritten markdown.
@@ -531,32 +796,91 @@ class NotesParser {
   /// The markdown stays the source of truth, so a toggle survives into PDF
   /// export and search with no extra state to keep in step. A bullet with no
   /// box (an assignment an app stripped the box from) gains one.
+  ///
+  /// The item is looked for again rather than trusted to be on the line it
+  /// was on: the notes may have been replaced since the screen was drawn, and
+  /// ticking whatever now stands on line 14 is worse than doing nothing.
+  /// Returns [markdown] itself when the item is not there any more.
   static String toggleTask(String markdown, NoteTask task) {
-    final lines = markdown.split('\n');
-    if (task.lineIndex < 0 || task.lineIndex >= lines.length) return markdown;
+    final now = _allWork(parse(markdown));
+    final found =
+        now
+            .where((t) => t.lineIndex == task.lineIndex && t.text == task.text)
+            .firstOrNull ??
+        now
+            .where((t) => t.text == task.text && t.done == task.done)
+            .firstOrNull;
+    if (found == null) return markdown;
+    return _tick(markdown, found.lineIndex, done: !task.done);
+  }
 
-    final line = lines[task.lineIndex];
-    if (_task.firstMatch(line) != null) {
-      lines[task.lineIndex] = line.replaceFirst(
-        RegExp(r'\[( |x|X)\]'),
-        task.done ? '[ ]' : '[x]',
-      );
-    } else if (_bullet.firstMatch(line) != null && !task.done) {
-      lines[task.lineIndex] = line.replaceFirstMapped(
-        RegExp(r'^(\s*[-*+•]\s+)'),
-        (m) => '${m.group(1)}[x] ',
-      );
-    } else {
-      return markdown;
+  /// The ticks from [from] put on the same work in [to].
+  ///
+  /// When somebody in the class replaces a lecture's notes, the new ones
+  /// arrive with every box empty. The work a student already finished is
+  /// still finished.
+  static String carryTicks({required String from, required String to}) {
+    final done = {
+      for (final t in _allWork(parse(from)))
+        if (t.done) _normalize(t.text),
+    }..remove('');
+    if (done.isEmpty) return to;
+
+    var out = to;
+    for (final t in _allWork(parse(to))) {
+      if (!t.done && done.contains(_normalize(t.text))) {
+        out = _tick(out, t.lineIndex, done: true);
+      }
     }
+    return out;
+  }
+
+  static List<NoteTask> _allWork(ParsedNotes notes) => [
+    ...notes.tasks,
+    ...notes.assignments,
+  ];
+
+  static String _tick(String markdown, int index, {required bool done}) {
+    final lines = markdown.split('\n');
+    final line = lines[index].replaceAll('\r', '');
+    final ending = lines[index].endsWith('\r') ? '\r' : '';
+    final heading = _markdownHeading.firstMatch(line);
+    lines[index] = heading != null
+        ? '- [${done ? 'x' : ' '}] '
+              '${(heading.group(2) ?? heading.group(3))!.trim()}$ending'
+        : '${_boxed(_lead(line, loose: true), done: done)}$ending';
     return lines.join('\n');
   }
 
-  /// The heading text of [line], or null when it is not a heading.
+  /// The notes without their word-for-word transcript, decided the way
+  /// [parse] decides it: any heading with "transcript" in it ("## Transcript",
+  /// "**Full transcript**", "Transcript:") starts it.
   ///
-  /// Accepts markdown headings anywhere, and bare lines only when they are
-  /// short and name a section we know — otherwise ordinary prose would be
-  /// mistaken for a heading.
+  /// For whatever leaves the phone. Sharing a lecture with the class used to
+  /// send the whole paste, so a teacher's every word went to the server and
+  /// into forty other phones, when the student had been told only the notes
+  /// go. The transcript runs to the next heading of a section Lecto knows
+  /// (Summary, Tasks…). An unknown heading inside it, "Part 2" or a speaker's
+  /// name, does not end it: cutting a little too much keeps a teacher's words
+  /// off the server, and cutting too little does not.
+  static String withoutTranscript(String markdown) {
+    final lines = markdown.replaceAll('\r', '').split('\n');
+    final out = <String>[];
+    var section = _Section.none;
+    for (final line in lines) {
+      final heading = _headingOf(line);
+      if (heading != null) {
+        final name = _normalize(heading.text);
+        final next = _sectionFor(name);
+        // A topic in the lecture notes is part of them, as in [parse].
+        final topic = section == _Section.studyGuide && !_endsStudyGuide(name);
+        if (!topic && next != _Section.none) section = next;
+      }
+      if (section != _Section.transcript) out.add(line);
+    }
+    return out.join('\n').trimRight();
+  }
+
   /// The same notes, with Lecto's section headings written as markdown.
   ///
   /// Chat apps strip formatting on the way out, so a reply pasted back in
@@ -575,7 +899,7 @@ class NotesParser {
         out.add(line);
         continue;
       }
-      final heading = _headingOf(line);
+      final heading = _headingOf(line)?.text;
       if (heading != null &&
           _sectionFor(_normalize(heading)) != _Section.none) {
         out.add(
@@ -588,10 +912,18 @@ class NotesParser {
     return out.join('\n');
   }
 
-  static String? _headingOf(String line) {
+  /// The heading [line] is, or null when it is not one.
+  ///
+  /// Accepts markdown headings anywhere, and bare lines only when they are
+  /// short and name a section we know — otherwise ordinary prose would be
+  /// mistaken for a heading.
+  static _Heading? _headingOf(String line) {
     final markdown = _markdownHeading.firstMatch(line);
     if (markdown != null) {
-      return (markdown.group(1) ?? markdown.group(2))?.trim();
+      final hashes = markdown.group(1);
+      return hashes == null
+          ? _Heading(markdown.group(3)!.trim(), _boldLevel)
+          : _Heading(markdown.group(2)!.trim(), hashes.length);
     }
 
     final trimmed = line.trim();
@@ -604,8 +936,36 @@ class NotesParser {
     if (normalized.split(' ').length > _maxHeadingWords) return null;
     if (_sectionFor(normalized) == _Section.none) return null;
 
-    return trimmed;
+    return _Heading(trimmed, 0);
   }
+
+  /// Whether a heading does nothing but name a section — "Assignments",
+  /// "Quizzes & Exams", "Upcoming tests" — as opposed to naming a thing in
+  /// it, like "Assignment 1: ER diagram" or "Midterm exam".
+  static bool _isPlainHeading(String name) =>
+      name.split(' ').every(_headingWords.contains);
+
+  static const _headingWords = {
+    // The sections themselves.
+    'summary', 'overview', 'tl', 'dr', 'tldr', 'concept', 'concepts', //
+    'glossary', 'definition', 'definitions', 'term', 'terms', 'point',
+    'points', 'idea', 'ideas', 'takeaway', 'takeaways', 'topic', 'topics',
+    'task', 'tasks', 'action', 'item', 'items', 'do', 'todo', 'practice',
+    'reading', 'assignment', 'assignments', 'homework', 'coursework',
+    'graded', 'ungraded', 'work', 'quiz', 'quizzes', 'exam', 'exams', 'test',
+    'tests', 'assessment', 'assessments', 'hint', 'hints', 'tip', 'tips',
+    'focus', 'prep', 'preparation', 'question', 'questions', 'mistake',
+    'mistakes', 'announcement', 'announcements', 'instruction',
+    'instructions', 'reminder', 'reminders', 'heads', 'up', 'notice',
+    'notices', 'miss', 'deadline', 'deadlines', 'due', 'date', 'dates',
+    'transcript', 'study', 'guide', 'note', 'notes', 'explanation',
+    // What people write around them.
+    'a', 'about', 'and', 'be', 'brief', 'careful', 'class', 'common',
+    'complete', 'core', 'covered', 'depth', 'detailed', 'discussed', 'don',
+    'dont', 'for', 'full', 'important', 'in', 'key', 'lecture', 'likely',
+    'list', 'main', 'mentioned', 'of', 'on', 'or', 'other', 'quick', 's',
+    'short', 't', 'the', 'this', 'to', 'upcoming', 'what',
+  };
 
   /// Strip markdown, numbering, emoji and punctuation for matching.
   static String _normalize(String raw) {
@@ -704,6 +1064,103 @@ class NotesParser {
     }
     return _Section.none;
   }
+}
+
+/// A heading and how deep it is: 0 for a bare line, 1 to 6 for `#`s.
+class _Heading {
+  const _Heading(this.text, this.level);
+
+  final String text;
+  final int level;
+}
+
+/// A list item taken apart: what stood in front of it, and what it says.
+class _Lead {
+  const _Lead({
+    required this.indent,
+    required this.marker,
+    required this.marks,
+    required this.boxed,
+    required this.done,
+    required this.text,
+  });
+
+  final String indent;
+  final String marker;
+
+  /// How many bullets there were. More than one is a list pasted into a list.
+  final int marks;
+  final bool boxed;
+  final bool done;
+  final String text;
+
+  bool get marked => marks > 0;
+
+  /// The bullet to write it back with. Older versions of the app only know
+  /// these four, and notes travel between phones.
+  String get bullet =>
+      const {'-', '*', '+', '•'}.contains(marker) ? marker : '-';
+}
+
+/// A piece of work while its lines are still being read.
+class _Draft {
+  _Draft(
+    this.text, {
+    required this.lineIndex,
+    this.done = false,
+    this.rawDate = '',
+    this.at,
+    List<String> said = const [],
+  }) : _said = [...said];
+
+  final String text;
+  final int lineIndex;
+  final bool done;
+  String rawDate;
+  Duration? at;
+  final List<String> _said;
+
+  /// A line written underneath this one, which is more about it.
+  void add(String raw) {
+    final (line, time) = NotesParser.splitTime(raw);
+    at ??= time;
+
+    var words = line;
+    final date = NotesParser._isoDate.firstMatch(line)?.group(0);
+    if (date != null) {
+      final intro = NotesParser._dateSaid.firstMatch(line)?.group(0) ?? '';
+      final onlyADate = !NotesParser._words.hasMatch(
+        NotesParser._withoutDate(line, isName: true),
+      );
+      if (onlyADate || NotesParser._introducesDate.hasMatch(intro)) {
+        if (rawDate.isEmpty) rawDate = date;
+        if (rawDate == date) words = NotesParser._withoutDate(line);
+      }
+    }
+    if (NotesParser._words.hasMatch(words)) {
+      _said.add(NotesParser._plain(words));
+    }
+  }
+
+  DateTime? get _date => rawDate.isEmpty ? null : DateTime.tryParse(rawDate);
+  String? get _details => _said.isEmpty ? null : _said.join(' · ');
+
+  NoteTask get asTask => NoteTask(
+    text: text,
+    done: done,
+    lineIndex: lineIndex,
+    due: _date,
+    details: _details,
+    at: at,
+  );
+
+  NoteQuiz get asQuiz => NoteQuiz(
+    title: text,
+    rawDate: rawDate,
+    date: _date,
+    details: _details,
+    at: at,
+  );
 }
 
 enum _Section {

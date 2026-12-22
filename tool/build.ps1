@@ -33,6 +33,19 @@ It is gitignored on purpose, so it never reaches the repo.
     Write-Error "$envFile is missing."
 }
 
+# Play forbids an app that updates itself, so the Play bundle is built from
+# env/play.json: public.json without UPDATE_MANIFEST_URL. With no address the
+# app's own update check is switched off.
+if ($Bundle) {
+    $envFile = "env/play.json"
+    if (-not (Test-Path $envFile)) {
+        Write-Error "env/play.json is missing. Copy env/public.json to env/play.json and delete its UPDATE_MANIFEST_URL line."
+    }
+    if ((Get-Content $envFile -Raw) -match 'UPDATE_MANIFEST_URL') {
+        Write-Error "env/play.json still has UPDATE_MANIFEST_URL. Google Play rejects apps that update themselves; delete that line."
+    }
+}
+
 $common = @("--flavor", $Flavor, "--dart-define-from-file=$envFile")
 
 if ($Flavor -eq 'dev' -and -not $Release -and -not $Bundle) {

@@ -121,6 +121,11 @@ class _SubjectDetailScreenState extends State<SubjectDetailScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.background,
+      // The page draws its own back button, except when it could not be
+      // read: then this is the only way out that can be seen.
+      appBar: _error != null
+          ? AppBar(backgroundColor: AppColors.background)
+          : null,
       body: _buildBody(),
       bottomNavigationBar: _subject == null
           ? null

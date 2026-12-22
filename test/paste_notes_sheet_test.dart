@@ -17,12 +17,13 @@ Deadlines
 ''';
 
   /// Pumps a button that opens the sheet, and records what it returned.
-  Future<List<bool>> openSheet(
+  Future<List<PasteChoice?>> openSheet(
     WidgetTester tester, {
     required String markdown,
-    bool replacesExisting = false,
+    bool hasNotes = false,
+    bool suggestAdding = false,
   }) async {
-    final results = <bool>[];
+    final results = <PasteChoice?>[];
 
     await tester.pumpWidget(
       MaterialApp(
@@ -35,7 +36,8 @@ Deadlines
                     context,
                     notes: NotesParser.parse(markdown),
                     markdownStyle: MarkdownStyleSheet(),
-                    replacesExisting: replacesExisting,
+                    hasNotes: hasNotes,
+                    suggestAdding: suggestAdding,
                   ),
                 );
               },
@@ -90,7 +92,7 @@ Deadlines
     await tester.tap(find.text('Save notes'));
     await tester.pumpAndSettle();
 
-    expect(results, [true]);
+    expect(results, [PasteChoice.save]);
   });
 
   testWidgets('Discard does not confirm', (tester) async {
@@ -99,7 +101,7 @@ Deadlines
     await tester.tap(find.text('Discard'));
     await tester.pumpAndSettle();
 
-    expect(results, [false]);
+    expect(results, [null]);
   });
 
   testWidgets('dismissing without choosing does not confirm', (tester) async {
@@ -109,7 +111,7 @@ Deadlines
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
 
-    expect(results, [false]);
+    expect(results, [null]);
   });
 
   testWidgets('warns when the paste is not notes', (tester) async {
@@ -121,22 +123,61 @@ Deadlines
     );
   });
 
-  testWidgets('warns when it would replace existing notes', (tester) async {
-    await openSheet(tester, markdown: structured, replacesExisting: true);
+  group('when there are notes already', () {
+    // The app used to decide this from what had been pasted since the screen
+    // was opened. Android closes it while the AI app is busy, so the second
+    // half of a long lecture came back and replaced the first.
+    testWidgets('asks whether to add to them or replace them', (tester) async {
+      await openSheet(tester, markdown: structured, hasNotes: true);
 
-    expect(
-      find.textContaining('replaces the notes already here'),
-      findsOneWidget,
-    );
-  });
+      expect(find.textContaining('has notes already'), findsOneWidget);
+      expect(find.text('Add to the notes'), findsOneWidget);
+      expect(find.text('Replace the notes'), findsOneWidget);
+      expect(find.text('Save notes'), findsNothing);
+    });
 
-  testWidgets('no replace warning for a first paste', (tester) async {
-    await openSheet(tester, markdown: structured);
+    for (final (label, choice) in [
+      ('Add to the notes', PasteChoice.add),
+      ('Replace the notes', PasteChoice.replace),
+      ('Discard', null),
+    ]) {
+      testWidgets('"$label" says so', (tester) async {
+        final results = await openSheet(
+          tester,
+          markdown: structured,
+          hasNotes: true,
+          suggestAdding: true,
+        );
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+        expect(results, [choice]);
+      });
+    }
 
-    expect(
-      find.textContaining('replaces the notes already here'),
-      findsNothing,
-    );
+    testWidgets('the likelier one is the button that stands out', (
+      tester,
+    ) async {
+      await openSheet(
+        tester,
+        markdown: structured,
+        hasNotes: true,
+        suggestAdding: true,
+      );
+      expect(
+        find.widgetWithText(FilledButton, 'Add to the notes'),
+        findsOneWidget,
+      );
+      expect(
+        find.widgetWithText(OutlinedButton, 'Replace the notes'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('a first paste is not asked about', (tester) async {
+      await openSheet(tester, markdown: structured);
+      expect(find.textContaining('has notes already'), findsNothing);
+      expect(find.text('Add to the notes'), findsNothing);
+    });
   });
 
   testWidgets('tasks are not tickable before saving', (tester) async {

@@ -89,21 +89,79 @@ create unique index if not exists idx_classes_view_code
 create or replace function public.without_transcript(p_markdown text)
 returns text language plpgsql immutable
 set search_path = public as $fn$
+-- The app's rule (NotesParser.withoutTranscript): any heading with
+-- "transcript" in it starts the transcript ("## Transcript", "**Full
+-- transcript**", "Transcript:"), and it runs to the next heading that names a
+-- section Lecto knows. It used to match only a heading that was exactly
+-- "Transcript", so "## Full transcript" reached the study site. An unknown
+-- heading inside it ("Part 2", a speaker) does not end it: cutting a little
+-- too much keeps a teacher's words off the site; too little does not.
 declare
-  pattern constant text :=
-    '(?n)^[[:space:]]{0,3}(#{1,6}[[:space:]]*)?\**[[:space:]]*transcript\**[[:space:]]*:?[[:space:]]*$';
-  cut int;
+  marked constant text :=
+    '^[[:space:]]{0,3}(#{1,6}[[:space:]]+(.+)|[*][*]([^*]+)[*][*])[[:space:]]*:?[[:space:]]*$';
+  known constant text :=
+    '(summary|overview|concept|glossary|task|assignment|homework|quiz|exam|'
+    || 'test|hint|important|study guide|lecture notes|deadline|date|announcement)';
+  line    text;
+  m       text[];
+  name    text;
+  bare    text;
+  kept    text[] := '{}';
+  cutting boolean := false;
 begin
   if p_markdown is null then
     return null;
   end if;
-  cut := regexp_instr(p_markdown, pattern, 1, 1, 0, 'i');
-  if cut is null or cut = 0 then
-    return p_markdown;
-  end if;
-  return rtrim(substr(p_markdown, 1, cut - 1));
+  foreach line in array string_to_array(replace(p_markdown, E'\r', ''), E'\n') loop
+    m := regexp_match(line, marked);
+    name := null;
+    if m is not null then
+      name := coalesce(m[2], m[3]);
+    else
+      -- A heading a chat app stripped the markers from: a short line of at
+      -- most six words, no bullet, not a sentence.
+      bare := btrim(line);
+      if length(bare) between 1 and 60
+         and bare !~ '[.]$'
+         and bare !~ '^[-*+•][[:space:]]'
+         and array_length(regexp_split_to_array(bare, '[[:space:]]+'), 1) <= 6 then
+        name := bare;
+      end if;
+    end if;
+    if name is not null then
+      name := lower(regexp_replace(name, '[^A-Za-z0-9 ]', ' ', 'g'));
+      if name ~ 'transcript' then
+        cutting := true;
+      elsif cutting and m is not null and name ~ known then
+        cutting := false;
+      end if;
+    end if;
+    if not cutting then
+      kept := kept || line;
+    end if;
+  end loop;
+  return rtrim(array_to_string(kept, E'\n'), E' \n');
 end;
 $fn$;
+
+-- Kept off the server, not only off the page. App versions before 1.3.3 sent
+-- the whole paste when a lecture was shared, transcript and all, and the
+-- class's phones received it. Whatever version shares it, it is cut here.
+-- Runs as the database: students share lectures, and without_transcript()
+-- is not theirs to call. Without this every share was refused.
+create or replace function public.lecture_posts_no_transcript()
+returns trigger language plpgsql security definer
+set search_path = public as $fn$
+begin
+  new.notes_markdown := public.without_transcript(new.notes_markdown);
+  return new;
+end;
+$fn$;
+
+drop trigger if exists lecture_posts_no_transcript on public.lecture_posts;
+create trigger lecture_posts_no_transcript
+  before insert or update of notes_markdown on public.lecture_posts
+  for each row execute function public.lecture_posts_no_transcript();
 
 -- ---------------------------------------------------------------------------
 -- The board
@@ -159,6 +217,10 @@ begin
                  'teacher', s.teacher,
                  'color',   s.color,
                  'is_lab',  s.is_lab,
+                 -- Set once the CR has moved the class on: the page files
+                 -- the subject away under it, with every lecture kept.
+                 'ended_as', s.ended_as,
+                 'ended_at', s.ended_at,
                  'times', coalesce((
                    select jsonb_agg(
                             jsonb_build_object(
@@ -170,7 +232,7 @@ begin
                           )
                    from public.subject_slots sl where sl.subject_id = s.id
                  ), '[]'::jsonb)
-               ) order by s.name
+               ) order by (s.ended_at is not null), s.ended_at desc, s.name
              )
       from public.class_subjects s where s.class_id = cls.id
     ), '[]'::jsonb),
@@ -216,7 +278,9 @@ begin
       join public.class_subjects s on s.id = p.subject_id
       where s.class_id = cls.id
         and (p.due_at is null or p.due_at > now() - interval '30 days')
-        and p.created_at >= cutoff
+        -- Announced long ago but still to come: a quiz set in week one for
+        -- week nine used to drop off the page six weeks before it happened.
+        and (p.created_at >= cutoff or p.due_at >= now())
     ), '[]'::jsonb),
 
     -- So the page can offer "load the whole term" honestly, with a number.

@@ -16,6 +16,16 @@ twice.
 | 4 | `admin_api.sql` | `admin_overview()` and `decide_cr()`, both refused to anybody not in `admins`. |
 | 5 | `class_feed.sql` | `my_feed()` — everything published to my subjects since I last looked — and the push trigger for an urgent announcement. |
 | 6 | `fix_profile_links.sql` | Foreign keys from enrolments and CRs to profiles, so a name can be read alongside them, and the profile policy a CR needs. |
+| 7 | `two_lectures_a_day.sql`, `study_site.sql`, `handoff.sql`, `downloads.sql` | Two sittings of a subject in a day, the study site, the laptop hand-off, the download form. |
+| 8 | `fix_2026_12_transcripts_board_export.sql` | Transcripts cut out of shared lecture notes on the server (a trigger, whatever app version shares them); the study site keeps announcements that are still to come; `admin_export()` for the admin page's full "Download a copy"; `delete_my_class_account()` for Settings → Privacy & data (Google Play requires it); the class feed sends corrected lectures again and tells phones from 1.3.3 what was taken back. Changes no rows. |
+| 9 | `fix_2026_12_clean_transcripts.sql` | Optional, on purpose, once: cuts transcripts out of lectures **already** shared. Run its SELECT first and read the list; the UPDATE is commented out until you mean it. |
+| 10 | `fix_2026_12_next_semester.sql` | Semesters. A CR's "Start next semester" (`start_next_term`) ends this semester's subjects, keeps their lectures, renames the class and keeps its code; `reopen_subject` brings one back. Anybody already in the class joins the new subjects without the code and without waiting (`enrol_more`, offers in `my_classes(2)`), except a subject they left or were taken out of (`enrol_gone`). The study site and admin page show ended subjects apart. Run after 8; safe to run again. Changes no rows until a CR starts a semester. |
+| 11 | `fix_2026_12_launch_check.sql` | Two fixes from walking every kind of person through the server: an urgent announcement is saved even when push is not set up or fails (it was refused outright without `push_config`), and "new subjects" offers only what the CR added after a student last picked (1.3.4 offered every subject they had left unticked). Run after 10; safe to run again. Changes no rows. |
+
+Tested on a local PostgreSQL 15 with stand-ins for Supabase's auth schema
+(December 2026): files 1–6, `two_lectures_a_day.sql`, `study_site.sql` and
+both fix files load (class_feed.sql minus its `pg_net` line, which needs
+Supabase), and the fix file runs twice cleanly.
 
 Then make yourself the admin. The admin panel is a web page, so it signs in
 with a real email rather than the app's anonymous identity:

@@ -8,16 +8,16 @@ import java.io.File
 import java.nio.ByteBuffer
 
 /**
- * Joins a recording's chunks into a single .m4a.
+ * Puts sound into a single .m4a.
  *
- * Lecture audio is recorded in chunks so a crash can only ever cost the chunk
- * in progress. Sharing wants the opposite: AI apps take a limited number of
- * files per chat — Gemini takes 10 — so a long lecture has to arrive as one
- * file or its tail is silently dropped.
+ * Used twice. While recording, a part is written as plain AAC, which is whole at
+ * every moment but opens in few apps, and is turned into an .m4a once it is
+ * done. For sharing, a lecture's parts are joined: AI apps take a limited number
+ * of files per chat (Gemini takes 10) and drop the rest without a word.
  *
- * The samples are copied across as they are. Every chunk comes from the same
- * recorder configuration, so no decoding or re-encoding is needed, which keeps
- * this fast and lossless.
+ * The sound is copied across as it is. Every part of a recording was made with
+ * the same settings, so nothing has to be decoded, which keeps this quick and
+ * loses nothing.
  */
 object AudioMerger {
 
@@ -25,15 +25,14 @@ object AudioMerger {
     private const val BUFFER_SIZE = 1 shl 20
 
     /**
-     * Merge [inputPaths], in order, into [outputPath].
+     * Join [inputPaths], in order, into [outputPath].
      *
-     * Returns the output path. Throws if no input holds a readable audio track.
+     * Returns how many of them could not be read all the way. One damaged part
+     * used to fail the whole lecture; the others are still worth having. Throws
+     * when nothing at all could be read, or the result could not be written.
      */
-    fun merge(inputPaths: List<String>, outputPath: String): String {
+    fun merge(inputPaths: List<String>, outputPath: String): Int {
         require(inputPaths.isNotEmpty()) { "No audio to merge" }
-
-        val readable = inputPaths.filter { File(it).let { f -> f.exists() && f.length() > 0 } }
-        require(readable.isNotEmpty()) { "None of the audio files exist" }
 
         val output = File(outputPath)
         output.parentFile?.mkdirs()
@@ -41,82 +40,120 @@ object AudioMerger {
 
         val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         val buffer = ByteBuffer.allocate(BUFFER_SIZE)
-        val bufferInfo = MediaCodec.BufferInfo()
+        val info = MediaCodec.BufferInfo()
 
-        var trackIndex = -1
+        var track = -1
         var started = false
-        // Chunks each start at zero, so every one is offset past the last.
-        var timeOffsetUs = 0L
+        var skipped = 0
+        // Each part starts at zero, so every one is moved to after the last.
+        var offsetUs = 0L
 
         try {
-            for (path in readable) {
+            for (path in inputPaths) {
                 val extractor = MediaExtractor()
                 try {
-                    extractor.setDataSource(path)
-
-                    val audioTrack = (0 until extractor.trackCount).firstOrNull { index ->
-                        extractor.getTrackFormat(index)
-                            .getString(MediaFormat.KEY_MIME)
-                            ?.startsWith("audio/") == true
-                    } ?: continue
-
-                    extractor.selectTrack(audioTrack)
-                    val format = extractor.getTrackFormat(audioTrack)
-
+                    val format = open(extractor, path)
+                    if (format == null) {
+                        skipped++
+                        continue
+                    }
                     if (!started) {
-                        trackIndex = muxer.addTrack(format)
+                        track = muxer.addTrack(format)
                         muxer.start()
                         started = true
                     }
 
-                    var lastSampleUs = 0L
+                    var lastUs = -1L
+                    var damaged = false
                     while (true) {
-                        val size = extractor.readSampleData(buffer, 0)
+                        // A read that fails ends this part; a write that fails
+                        // ends everything, because the result is what is broken.
+                        val size = try {
+                            extractor.readSampleData(buffer, 0)
+                        } catch (e: Exception) {
+                            damaged = true
+                            -1
+                        }
                         if (size < 0) break
 
-                        val sampleTimeUs = extractor.sampleTime
-                        bufferInfo.offset = 0
-                        bufferInfo.size = size
-                        bufferInfo.presentationTimeUs = timeOffsetUs + sampleTimeUs
-                        bufferInfo.flags = extractor.sampleFlags
+                        info.set(0, size, offsetUs + extractor.sampleTime, extractor.sampleFlags)
+                        muxer.writeSampleData(track, buffer, info)
+                        lastUs = extractor.sampleTime
 
-                        muxer.writeSampleData(trackIndex, buffer, bufferInfo)
-                        lastSampleUs = sampleTimeUs
-                        extractor.advance()
+                        val more = try {
+                            extractor.advance()
+                        } catch (e: Exception) {
+                            damaged = true
+                            false
+                        }
+                        if (!more) break
                     }
 
-                    // Start the next chunk after this one's final sample. Without
-                    // this every chunk would overwrite the first's timeline and
-                    // the merged file would report the duration of one chunk.
-                    timeOffsetUs += lastSampleUs + sampleGapUs(format)
+                    // The next part starts after this one's last sample. Without
+                    // this each would be written over the first, and the result
+                    // would say it lasts as long as one part.
+                    if (lastUs >= 0) offsetUs += lastUs + frameUs(format)
+                    if (damaged || lastUs < 0) skipped++
                 } finally {
                     extractor.release()
                 }
             }
 
             if (!started) throw IllegalStateException("No audio track found to merge")
+            muxer.stop()
         } catch (e: Exception) {
-            runCatching { if (started) muxer.stop() }
-            muxer.release()
+            runCatching { muxer.release() }
             output.delete()
             throw e
         }
 
-        muxer.stop()
         muxer.release()
-        return outputPath
+        return skipped
     }
 
-    /**
-     * How long one encoded frame lasts, so the next chunk starts after the last
-     * sample rather than on top of it.
-     *
-     * AAC encodes 1024 samples per frame; at 22.05kHz that is ~46ms.
-     */
-    private fun sampleGapUs(format: MediaFormat): Long {
-        val sampleRate = runCatching {
-            format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        }.getOrDefault(44100)
-        return 1_024_000_000L / sampleRate
+    /** How long the sound in [path] lasts, or null when it cannot be played. */
+    fun lengthMs(path: String): Long? {
+        val extractor = MediaExtractor()
+        return try {
+            val format = open(extractor, path) ?: return null
+            // At least one piece of it has to be there: the header of a file cut
+            // off half way can promise sound that never came.
+            if (extractor.readSampleData(ByteBuffer.allocate(BUFFER_SIZE), 0) < 0) return null
+            val us = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                format.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                0L
+            }
+            (us / 1000).takeIf { it > 0 }
+        } catch (e: Exception) {
+            null
+        } finally {
+            extractor.release()
+        }
+    }
+
+    /** Point [extractor] at the sound in [path]; null when there is none. */
+    private fun open(extractor: MediaExtractor, path: String): MediaFormat? {
+        val file = File(path)
+        if (!file.exists() || file.length() == 0L) return null
+        return try {
+            extractor.setDataSource(path)
+            val index = (0 until extractor.trackCount).firstOrNull {
+                extractor.getTrackFormat(it)
+                    .getString(MediaFormat.KEY_MIME)
+                    ?.startsWith("audio/") == true
+            } ?: return null
+            extractor.selectTrack(index)
+            extractor.getTrackFormat(index)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** How long one encoded piece of sound lasts: 1024 samples of it. */
+    private fun frameUs(format: MediaFormat): Long {
+        val rate = runCatching { format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }
+            .getOrDefault(44100)
+        return 1_024_000_000L / rate
     }
 }

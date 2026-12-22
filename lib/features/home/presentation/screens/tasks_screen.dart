@@ -6,14 +6,18 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/ui/motion.dart';
+import '../../../../core/utils/calendar_days.dart';
+import '../../../../core/utils/local_changes.dart';
 import '../../../../shared/widgets/empty_state.dart';
 import '../../../../shared/widgets/page_title.dart';
+import '../../../class_space/presentation/pull_class.dart';
 import '../../../recording/data/local/recording_dao.dart';
 import '../../../recording/data/local/recording_feed.dart';
 import '../../../subjects/data/subject_dao.dart';
 import '../../data/home_digest.dart';
 import '../widgets/home_task_row.dart';
 import '../widgets/item_detail_sheet.dart';
+import '../widgets/notice_row.dart';
 
 /// Every task your lectures handed out.
 ///
@@ -28,7 +32,7 @@ class TasksScreen extends StatefulWidget {
   State<TasksScreen> createState() => _TasksScreenState();
 }
 
-class _TasksScreenState extends State<TasksScreen> {
+class _TasksScreenState extends State<TasksScreen> with ReloadsOnChange {
   late final HomeDigestBuilder _builder = HomeDigestBuilder(
     dao: context.read<RecordingDao>(),
     feed: context.read<RecordingFeed>(),
@@ -36,6 +40,10 @@ class _TasksScreenState extends State<TasksScreen> {
   );
 
   List<HomeTask> _open = const [];
+
+  /// Last term's, or as good as. Still there to be ticked off, and not counted
+  /// among what there is to do.
+  List<HomeTask> _old = const [];
   List<HomeTask> _done = const [];
   _View _view = _View.assignments;
 
@@ -53,6 +61,14 @@ class _TasksScreenState extends State<TasksScreen> {
     _load();
   }
 
+  @override
+  Future<void> reload() => _load();
+
+  Future<void> _refresh() async {
+    await pullFromClass(context);
+    if (mounted) await _load();
+  }
+
   Future<void> _load() async {
     final digest = await _builder.build();
     if (!mounted) return;
@@ -60,7 +76,8 @@ class _TasksScreenState extends State<TasksScreen> {
   }
 
   void _apply(HomeDigest digest) {
-    _open = digest.todayTasks.where((task) => !task.done).toList();
+    _open = digest.openTasks;
+    _old = digest.oldTasks;
     _done = digest.tasks.where((task) => task.done).toList();
     _isLoading = false;
     // Open on whichever list has something in it, until the student picks.
@@ -74,17 +91,14 @@ class _TasksScreenState extends State<TasksScreen> {
   bool _viewChosen = false;
 
   Future<void> _toggle(HomeTask task) async {
-    final changed = await _builder.toggleTask(task);
-    if (!mounted) return;
-    if (!changed) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Couldn\'t update that task. Open its lecture instead.',
-          ),
-        ),
-      );
+    var changed = false;
+    try {
+      changed = await _builder.toggleTask(task);
+    } catch (e) {
+      debugPrint('TasksScreen: could not tick a task: $e');
     }
+    if (!mounted) return;
+    if (!changed) sayNotTicked(context);
     await _load();
   }
 
@@ -98,16 +112,14 @@ class _TasksScreenState extends State<TasksScreen> {
       context,
       task: task,
       onToggle: () => _toggle(task),
-    ).then((_) => _load());
+    );
   }
 
   /// [items] in due-date buckets, in order, skipping empty ones.
   List<(_Bucket, List<HomeTask>)> _buckets(List<HomeTask> items) {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
     final groups = <_Bucket, List<HomeTask>>{};
     for (final task in items) {
-      groups.putIfAbsent(_Bucket.of(task.dueAt, today), () => []).add(task);
+      groups.putIfAbsent(_Bucket.of(task), () => []).add(task);
     }
     return [
       for (final bucket in _Bucket.values)
@@ -115,14 +127,10 @@ class _TasksScreenState extends State<TasksScreen> {
     ];
   }
 
-  int get _dueThisWeek {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    return _open.where((task) {
-      final bucket = _Bucket.of(task.dueAt, today);
-      return bucket == _Bucket.today || bucket == _Bucket.week;
-    }).length;
-  }
+  int get _dueThisWeek => _open.where((task) {
+    final bucket = _Bucket.of(task);
+    return bucket == _Bucket.today || bucket == _Bucket.week;
+  }).length;
 
   @override
   Widget build(BuildContext context) {
@@ -136,7 +144,7 @@ class _TasksScreenState extends State<TasksScreen> {
               )
             : RefreshIndicator(
                 color: AppColors.primary,
-                onRefresh: _load,
+                onRefresh: _refresh,
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(20, 16, 20, 130),
                   children: [
@@ -154,7 +162,7 @@ class _TasksScreenState extends State<TasksScreen> {
                       dueThisWeek: _dueThisWeek,
                     ),
                     const SizedBox(height: 18),
-                    if (_open.isEmpty && _done.isEmpty)
+                    if (_open.isEmpty && _done.isEmpty && _old.isEmpty)
                       const _EmptyTasks()
                     else ...[
                       _Segmented(
@@ -181,8 +189,11 @@ class _TasksScreenState extends State<TasksScreen> {
 
   List<Widget> _viewBody() {
     final items = switch (_view) {
-      _View.assignments => _openAssignments,
-      _View.tasks => _openTasks,
+      _View.assignments => [
+        ..._openAssignments,
+        ..._old.where((t) => t.isAssignment),
+      ],
+      _View.tasks => [..._openTasks, ..._old.where((t) => !t.isAssignment)],
       _View.done => _done,
     };
     if (items.isEmpty) return [_Nothing(view: _view)];
@@ -215,19 +226,18 @@ enum _Bucket {
   today('Today', AppColors.primary),
   week('This week', Color(0xFFA66E0A)),
   later('Later', AppColors.inkSky),
-  undated('No date', AppColors.textMuted);
+  undated('No date', AppColors.textMuted),
+  old('A while ago', AppColors.textMuted);
 
   const _Bucket(this.label, this.color);
   final String label;
   final Color color;
 
-  static _Bucket of(DateTime? due, DateTime today) {
+  static _Bucket of(HomeTask task) {
+    if (task.isOld()) return _Bucket.old;
+    final due = task.dueAt;
     if (due == null) return _Bucket.undated;
-    final days = DateTime(
-      due.year,
-      due.month,
-      due.day,
-    ).difference(today).inDays;
+    final days = daysFromToday(due);
     if (days < 0) return _Bucket.overdue;
     if (days == 0) return _Bucket.today;
     if (days < 7) return _Bucket.week;
@@ -279,12 +289,16 @@ class _ProgressHero extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    const Text(
-                      'to do',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.inkMint,
+                    const Flexible(
+                      child: Text(
+                        'to do',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.inkMint,
+                        ),
                       ),
                     ),
                   ],
